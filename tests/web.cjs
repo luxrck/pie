@@ -1157,8 +1157,8 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     return rpc('device/scan', { pixels: btoa(pixels) });
   });
   const decoded = await decode();
-  assert.equal(decoded.split('/')[4].slice(-6), code);
-  assert.match(decoded.split('/')[5], /^[\w-]{43}$/);
+  assert.match(decoded, /^pie:\/\/pair\/v2\/[^/]+\/[a-f0-9]{64}\/[a-f0-9]{64}\/[\w-]{43}$/);
+  assert.notEqual(decoded.split('/')[5], decoded.split('/')[6]);
   await phone.click('#host');
   await android.click('#host');
   await pairButton(android).tap();
@@ -1198,6 +1198,8 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await pairButton(android).tap();
   await mac.getByRole('button', { name: '允许配对' }).waitFor();
   assert.equal(await android.evaluate(() => window.testCamera.active), false);
+  await android.getByRole('button', { name: '允许配对' }).tap();
+  await android.getByText('等待另一台设备确认…').waitFor();
   await android.keyboard.press('Escape');
   await mac.waitForSelector('.device-code strong', { state: 'hidden' });
   await mac.keyboard.press('Escape');
@@ -1213,6 +1215,9 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await mac.getByRole('button', { name: '允许配对' }).waitFor();
   assert.equal(await mac.locator('.device-code strong').innerText(), await phone.locator('.device-code strong').innerText());
   await mac.getByRole('button', { name: '允许配对' }).click();
+  await mac.getByText('等待另一台设备确认…').waitFor();
+  assert.equal(await phone.getByText('完成', { exact: true }).count(), 0);
+  await phone.getByRole('button', { name: '允许配对' }).tap();
   await phone.getByText('完成', { exact: true }).click();
   await phone.locator('#panel').waitFor({ state: 'hidden' });
   await mac.getByText('完成', { exact: true }).click();
@@ -1444,7 +1449,8 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.waitForSelector('.pair-code');
   assert.equal(await phone.locator('.device-content').evaluate(el => getComputedStyle(el).animationName),
     'ios-page-next-to-current');
-  assert.match((await phone.innerText('.device-content')).trim(), /^\d{3} \d{3}$/);
+  assert.match((await phone.innerText('.pair-code')).trim(), /^\d{3} \d{3}$/);
+  assert.equal(await phone.innerText('.invitation small'), 'PIN 仅限同一局域网');
   const localQR = phone.locator('.invitation canvas');
   const digits = phone.locator('.pair-code');
   const arc = phone.locator('.pair-code circle:last-child');

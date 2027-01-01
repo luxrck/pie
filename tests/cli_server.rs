@@ -85,9 +85,15 @@ impl Client {
         writeln!(self.child.stdin.as_mut().unwrap(), "{req}\r").unwrap();
     }
     fn response(&mut self) -> Value {
+        self.response_for(self.serial)
+    }
+    fn response_for(&mut self, id: usize) -> Value {
+        if let Some(msg) = self.events.iter().find(|m| m["id"] == id) {
+            return msg.clone();
+        }
         loop {
             let msg = self.recv();
-            if msg["id"] == self.serial {
+            if msg["id"] == id {
                 return msg;
             }
             self.events.push(msg);
@@ -1201,6 +1207,52 @@ fn wasm_command_exports_only() {
 }
 
 impl Client {
+    fn invitation(&mut self) -> Value {
+        use base64::Engine;
+        let data = self.call("device/code", json!({}));
+        assert_eq!(data["code"].as_str().unwrap().len(), 6);
+        // Read the same matrix as the camera. No test-only access to credentials.
+        let cells = data["cells"].as_str().unwrap().as_bytes();
+        let width = data["width"].as_u64().unwrap() as usize;
+        let mut pixels = vec![255; 400 * 400];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let x = (i % 400) * (width + 8) / 400;
+            let y = (i / 400) * (width + 8) / 400;
+            if (4..width + 4).contains(&x)
+                && (4..width + 4).contains(&y)
+                && cells[(y - 4) * width + x - 4] == b'1'
+            {
+                *pixel = 0;
+            }
+        }
+        let pixels = base64::engine::general_purpose::STANDARD.encode(pixels);
+        let qr = self.call("device/scan", json!({"pixels":pixels}));
+        let mut fields = qr
+            .as_str()
+            .unwrap()
+            .strip_prefix("pie://pair/v2/")
+            .unwrap()
+            .split('/');
+        let addresses = fields.next().unwrap();
+        let room = fields.next().unwrap();
+        let secret = fields.next().unwrap();
+        let key = fields.next().unwrap();
+        assert!(fields.next().is_none());
+        assert_eq!(addresses.split(',').next().unwrap(), data["address"]);
+        assert_eq!(room, data["room"]);
+        assert_eq!(room.len(), 64);
+        assert_eq!(secret.len(), 64);
+        assert_ne!(room, secret);
+        json!({"address":data["address"],"room":room,"secret":secret,"key":key})
+    }
+
+    // device/pair stays outstanding while the scanner confirms in a second RPC.
+    fn consent(&mut self, request: &Value, allow: bool) -> Value {
+        let pair = self.serial;
+        self.call("device/confirm", json!({"request":request,"allow":allow}));
+        self.response_for(pair)
+    }
+
     fn remote(&mut self, device: &Value, method: &str, params: Value) -> Value {
         self.serial += 1;
         let req = json!({"jsonrpc":"2.0","method":"device/send","params":{"device":device,
@@ -1217,7 +1269,7 @@ impl Client {
 }
 
 #[test]
-fn code_only_pairing_and_reconnect_through_transit() {
+fn qr_pairing_and_reconnect_through_transit() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let relay = listener.local_addr().unwrap().to_string();
     let (tx, rx) = mpsc::channel();
@@ -1256,30 +1308,36 @@ fn code_only_pairing_and_reconnect_through_transit() {
     let start = |s| Client::with_relay(s, "http://127.0.0.1:1", &["server", "--app"], &relay);
     let mut a = start(&host);
     let mut b = start(&phone);
-    let code = a.call("device/code", json!({}))["code"].clone();
+    let mut qr = a.invitation();
+    // No discovery, no PIN fallback to the transit server.
+    assert!(b.request("device/pair", json!({"code":"012345"}))["error"].is_object());
     // A stale QR falls back to transit but must still verify the QR's key.
     let stale = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    let bad = json!({"address":stale,"code":code,"key":"different-device"});
+    qr["address"] = json!(stale);
+    let mut bad = qr.clone();
+    bad["key"] = json!("A".repeat(43));
     assert!(b.request("device/pair", bad)["error"].is_object());
     let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(b.call("device/list", json!({}))["devices"], json!([]));
 
-    b.send("device/pair", json!({"code":code}));
+    b.send("device/pair", qr.clone());
     let request = a.until("device/pairing");
     assert!(request["address"].is_null());
     assert_eq!(request["request"], b.until("device/pairing")["request"]);
     assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
     let meeting = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(first, meeting);
-    assert_eq!(&meeting[58..], &code.as_str().unwrap()[..6]);
+    assert_eq!(meeting, qr["room"]);
+    assert_ne!(meeting, qr["secret"]);
     a.call(
         "device/confirm",
         json!({"request":request["request"],"allow":true}),
     );
-    let id = b.response()["result"]["device"].clone();
+    assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
+    let id = b.consent(&request["request"], true)["result"]["device"].clone();
     assert!(id.is_string());
     assert_eq!(
         b.call("device/list", json!({}))["devices"][0]["address"],
@@ -1315,27 +1373,47 @@ fn ipv6_pairing_requires_local_consent_and_an_unexpired_invitation() {
     let start = |s| Client::with_args(s, "http://127.0.0.1:1", &["server", "--app"]);
     let mut a = start(&host);
     let mut b = start(&client);
-    let mut code = a.call("device/code", json!({}));
-    let port = code["address"]
+    let mut qr = a.invitation();
+    let port = qr["address"]
         .as_str()
         .unwrap()
         .parse::<std::net::SocketAddr>()
         .unwrap()
         .port();
     let addr = format!("[::1]:{port}");
-    let bad = json!({"code":code["code"],"address":addr,"key":"wrong"});
-    assert!(b.request("device/pair", bad)["error"].is_object());
-    b.send("device/pair", json!({"code":code["code"],"address":addr}));
+    qr["address"] = json!(addr);
+    for field in ["key", "room", "secret"] {
+        let mut bad = qr.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        assert!(b.request("device/pair", bad)["error"].is_object());
+    }
+    for bad in [
+        json!({"code":"123456123456","address":addr}),
+        json!({"code":"123456","address":addr}),
+    ] {
+        assert!(b.request("device/pair", bad)["error"].is_object());
+    }
+    b.send("device/pair", qr.clone());
     let request = a.until("device/pairing")["request"].clone();
     assert_eq!(b.until("device/pairing")["request"], request);
     b.call("device/cancel", json!({"request":request}));
     assert_eq!(a.until("device/expired")["request"], request);
-    code = a.call("device/code", json!({}));
-    for allow in [false, true] {
-        let params = json!({"code":code["code"],"address":addr});
+    assert!(b.request("device/pair", qr)["error"].is_object());
+
+    let mut expired = a.invitation();
+    expired["address"] = json!(addr);
+    a.call("device/expire", json!({"room":expired["room"]}));
+    assert!(b.request("device/pair", expired)["error"].is_object());
+
+    for (issuer, scanner) in [(false, true), (true, false), (true, true)] {
+        let mut params = a.invitation();
+        params["address"] = json!(addr);
         b.send("device/pair", params.clone());
         let verify = a.until("device/pairing");
-        assert_eq!(verify["request"], b.until("device/pairing")["request"]);
+        let other = b.until("device/pairing");
+        assert_eq!(verify["request"], other["request"]);
+        assert_eq!(other["device"], params["key"]);
+        assert!(other["name"].is_string());
         assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
         assert!(
             a.request("device/confirm", json!({"request":"stale","allow":true}))["error"]
@@ -1343,20 +1421,20 @@ fn ipv6_pairing_requires_local_consent_and_an_unexpired_invitation() {
         );
         a.call(
             "device/confirm",
-            json!({"request":verify["request"],"allow":allow}),
+            json!({"request":verify["request"],"allow":issuer}),
         );
-        let reply = b.response();
+        assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
+        let reply = if issuer {
+            b.consent(&other["request"], scanner)
+        } else {
+            b.response()
+        };
+        let allow = issuer && scanner;
         assert_eq!(reply["result"]["device"].is_string(), allow);
         assert!(b.request("device/pair", params)["error"].is_object());
         if !allow {
             assert_eq!(b.call("device/list", json!({}))["devices"], json!([]));
-            code = a.call("device/code", json!({}));
-            a.call("device/expire", json!({"code":code["code"]}));
-            assert!(
-                b.request("device/pair", json!({"address":addr,"code":code["code"]}))["error"]
-                    .is_object()
-            );
-            code = a.call("device/code", json!({}));
+            assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
         }
     }
     assert_eq!(
@@ -1364,15 +1442,16 @@ fn ipv6_pairing_requires_local_consent_and_an_unexpired_invitation() {
         addr
     );
     // A fresh scan while online should update a previously saved route, too.
-    let code = a.call("device/code", json!({}));
+    let mut qr = a.invitation();
     let v4 = format!("127.0.0.1:{port}");
-    b.send("device/pair", json!({"address":v4,"code":code["code"]}));
+    qr["address"] = json!(v4);
+    b.send("device/pair", qr);
     let verify = a.until("device/pairing");
     a.call(
         "device/confirm",
         json!({"request":verify["request"],"allow":true}),
     );
-    assert!(b.response()["result"]["device"].is_string());
+    assert!(b.consent(&verify["request"], true)["result"]["device"].is_string());
     assert_eq!(
         b.call("device/list", json!({}))["devices"][0]["address"],
         v4
@@ -1410,34 +1489,38 @@ fn paired_apps_share_the_live_turn_in_both_directions() {
     let start = |s| Client::with_args(s, &url, &["server", "--app"]);
     let mut a = start(&mac);
     let mut b = start(&phone);
-    let code = a.call("device/code", json!({}));
-    let addr = format!(
-        "127.0.0.1:{}",
-        code["address"]
-            .as_str()
-            .unwrap()
-            .split(':')
-            .next_back()
-            .unwrap()
-    );
-    let pin = code["code"].as_str().unwrap();
-    let wrong = format!("{}{}", &pin[..11], if pin.ends_with('0') { 1 } else { 0 });
-    assert!(b.request("device/pair", json!({"address":addr,"code":wrong}))["error"].is_object());
+    let mut qr = a.invitation();
+    let port = qr["address"]
+        .as_str()
+        .unwrap()
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    qr["address"] = json!(addr);
+    let mut wrong = qr.clone();
+    wrong["secret"] = json!("0".repeat(64));
+    assert!(b.request("device/pair", wrong)["error"].is_object());
     assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
     // A stale route accepts TCP but never speaks Pie. Still reach the fallback.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    b.send(
-        "device/pair",
-        json!({"address":silent.local_addr().unwrap(),"fallback":addr,"code":code["code"]}),
-    );
+    qr["address"] = json!(silent.local_addr().unwrap());
+    qr["fallback"] = json!(addr);
+    b.send("device/pair", qr);
     let verify = a.until("device/pairing");
     assert_eq!(verify["request"], b.until("device/pairing")["request"]);
+    assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
+    let pending = b.serial;
+    b.call(
+        "device/confirm",
+        json!({"request":verify["request"],"allow":true}),
+    );
     assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
     a.call(
         "device/confirm",
         json!({"request":verify["request"],"allow":true}),
     );
-    let id = b.response()["result"]["device"].clone();
+    let id = b.response_for(pending)["result"]["device"].clone();
     let peer = a.until("device/changed")["devices"][0]["id"].clone();
     assert_ne!(id, peer);
     assert_eq!(

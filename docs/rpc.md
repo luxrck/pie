@@ -153,18 +153,24 @@ App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后�
 | 本机方法 | 作用 |
 | --- | --- |
 | `device/list`、`device/changed` | 列出本机名称和各设备的 ID、名称、地址、连接方式、在线状态 `online`、自动重连状态 `connecting` 及连接代次。直连尝试或中继会合后建立连接时 `connecting` 为真，等待中继会合期间为假。后者是通知 |
-| `device/code`、`device/expire` | 生成一次性凭据 `code`（6 位公开会合号和 6 位配对码拼接，只显示后 6 位）、中继启用标志 `relay`、地址 `address`、可选备用地址 `fallback` 和二维码矩阵，或撤销指定 `code` |
+| `device/code`、`device/expire` | 生成 6 位字符串 `code`、二维码矩阵 `cells` 和宽度 `width`、随机会合标识 `room`、中继启用标志 `relay`、地址 `address` 和可选备用地址 `fallback`。用 `room` 撤销本次邀请 |
 | `device/scan` | 本地识别 400×400 灰度图，`pixels` 为 Base64 |
-| `device/pair` | 手输只传 6 位数字字符串 `code`，局域网发现补齐会合号。扫码自动传完整 `code`、`address`、`key`（主机公钥）和可选 `fallback`。无法直连时尝试中继。等待出码端确认后返回 |
-| `device/pairing`、`device/expired` | 本机通知。前者携带 `request` 和 `outgoing`，两端展示同一握手标识的前八个字符，出码端另有设备 ID、名称、直连地址（中继时为 `null`）。后者通知出码端等待的请求已经结束 |
-| `device/confirm`、`device/cancel` | 出码端提交完整的 `request` 和布尔值 `allow`。扫码端可按 `request` 取消 |
+| `device/pair` | 手输只传 6 位数字字符串 `code`。扫码传 `address`、`room`、`secret`、`key`（出码端公钥）和可选 `fallback`。双方确认后返回 |
+| `device/pairing`、`device/expired` | 本机通知。前者携带 `request`、`outgoing`、对端的 `device`、`name` 和直连地址 `address`（中继时为 `null`）。两端展示同一握手标识的前八个字符。后者通知对应请求已失效 |
+| `device/confirm`、`device/cancel` | 两端各自提交完整的 `request` 和布尔值 `allow`。等待期间任一端可按 `request` 取消 |
 | `device/ssh` | 仅桌面端支持。先传主机信息获取指纹，确认后带上指纹和凭据登录。已保存的主机可传 `device` 和本次凭据 |
 | `device/remove` | 传 `device`，关闭连接并移除本机的信任记录 |
 | `device/send`、`device/message` | 本机发送及接收通知，`params` 中的 `device` 指定对端，`message` 是原始 JSON-RPC 对象 |
 
-手输配对码时，Apple 设备优先用 Bonjour 的 `_pie-pair._tcp` 查找本地出码端。通用发现协议在 IPv4 UDP 39471 广播 `pie/3 discover`，出码端返回两字节大端端口和六字节 ASCII 公开会合号。两种发现方式均不发送配对码。中继使用 Transit v1，初次会合标识由 `70696501` 和左侧补零至 56 位的会合号组成。完整配对码只用于两端的 SPAKE2。批准后，若双方启用中继，出码端通过加密连接交付新的 256 位随机重连标识。重连时双方优先直连，失败后用该标识会合并验证已保存的公钥。中继地址不写入对端地址字段。
+**PIN** 仅允许同一局域网直连。Apple 设备优先用 Bonjour 的 `_pie-pair._tcp` 查找本地出码端。通用发现协议在 IPv4 UDP 39471 广播 `pie/4 discover`，出码端返回两字节大端端口和六字节 ASCII 公开会合号。两种发现方式均不发送 PIN。两端按实际连接的本地接口和子网掩码检查对端地址，排除回环和点对点接口。PIN 无法直连时结束，不经过中继。
 
-扫码内容为 `pie://pair/<地址[,备用地址]>/<会合号和配对码>/<设备公钥>`，IPv6 使用 `[地址]:端口`。两端须升级后再进行首次配对。直连在 TCP 建连和 Pie 探测失败时切换地址，设备身份不匹配则终止。首次配对使用 SPAKE2 和 Noise XXpsk0，重连使用 Noise XX 并核对已保存的设备公钥。每端在同一条双向连接上独立发起 RPC。全局数据目录的 `devices.json` 包含设备私钥和对端记录，不能分享。SSH 连接只转发标准 JSONL。Unix 的 `pie server --attach` 使用全局数据目录下的 `run/app.sock`。操作步骤见 [设备与远程会话](gui.md#设备与远程会话)。
+**扫码** 使用 `pie://pair/v2/<地址[,备用地址]>/<room>/<secret>/<key>`，IPv6 地址写成 `[地址]:端口`。`room` 和 `secret` 各自独立随机生成 256 位，分别编码为 64 个十六进制字符。`key` 是出码端公钥的无填充 Base64URL 表示。直连在 TCP 建连或 Pie 探测失败时切换地址，直连都失败后可通过 Transit v1 中继会合。只向中继登记 `room`。扫码端必须校验公钥，身份不匹配时终止。
+
+**首次配对** 要求两端都升级。PIN 和扫码使用不同的握手模式与 SPAKE2 身份上下文，通过 Noise XXpsk0 建立加密通道。两种凭证共用 120 秒有效期和 5 次尝试额度。双方核对字符并明确同意后才建立信任。完成、拒绝、取消确认或重新出码均使原邀请的两种凭证同时失效。
+
+**重连** 沿用已保存的设备公钥和 Noise XX。无论首次配对方式，若双方均启用中继，出码端会在双方同意后通过加密连接交付独立的 256 位随机重连标识。重连优先直连，失败后可用该标识跨网会合。中继地址不写入对端地址字段。
+
+每端在同一条双向连接上独立发起 RPC。全局数据目录的 `devices.json` 包含设备私钥和对端记录，不能分享。SSH 连接只转发标准 JSONL。Unix 的 `pie server --attach` 使用全局数据目录下的 `run/app.sock`。操作步骤见 [设备与远程会话](gui.md#设备与远程会话)。
 
 ## 本机浏览器
 

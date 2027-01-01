@@ -52,7 +52,7 @@ const devices = (() => {
   function route(msg) {
     if (msg.method === 'device/pairing') return verify(msg.params);
     if (msg.method === 'device/expired') {
-      if (pairing?.request === msg.params.request && p.open) {
+      if (pairing?.request === msg.params.request && !pairing.outgoing && p.open) {
         pairing.box.replaceChildren(node('p', '配对已结束。'), link('重新配对', 'retry', pair));
         pairing = null;
       }
@@ -566,7 +566,7 @@ const devices = (() => {
   function verify({ request, outgoing, name, device }) {
     const cancel = () => rpc('device/cancel', { request }).catch(() => {});
     if (!p.open || !pairing?.box.isConnected || outgoing !== pairing.outgoing) {
-      if (outgoing) cancel();
+      cancel();
       return;
     }
     const box = pairing.box;
@@ -574,23 +574,24 @@ const devices = (() => {
     const check = node('strong', request.slice(0, 4) + ' ' + request.slice(4, 8));
     const area = node('div', null, 'device-code');
     area.append(check);
-    if (outgoing) {
-      cleanup = cancel;
-      box.replaceChildren(node('p', '请在另一台设备核对并允许配对。配对后双方可操作会话和执行工具。'), area);
-      return;
-    }
-    const confirm = async (allow) => {
-      if (allow) pairing.peer = device;
-      await rpc('device/confirm', { request, allow });
-      if (!allow && box.isConnected) await dismiss();
+    if (outgoing) cleanup = cancel;
+    const confirm = async (accepted) => {
+      if (allow.disabled) return;
+      allow.disabled = deny.disabled = true;
+      if (accepted && !outgoing) pairing.peer = device;
+      await rpc('device/confirm', { request, allow: accepted });
+      if (!box.isConnected || !p.open || pairing?.request !== request) return;
+      if (!accepted) return dismiss();
+      box.replaceChildren(node('p', '等待另一台设备确认…'), area, button('取消', dismiss));
     };
     const allow = button('允许配对', () => confirm(true));
+    const deny = button('拒绝', () => confirm(false));
     allow.className = 'primary';
     box.replaceChildren(
-      node('p', name + ' 请求配对。请核对两端字符，允许后双方可访问会话并执行工具。'),
+      node('p', '与 ' + name + ' 配对前，请核对两端字符是否一致。配对后双方可访问会话并执行工具。'),
       area,
       allow,
-      button('拒绝', () => confirm(false)),
+      deny,
     );
   }
   function pair() {
@@ -603,11 +604,11 @@ const devices = (() => {
     const note = mobile ? null : node('p', '配对后双方可操作会话和执行工具。');
     if (note) box.append(note, link('配对', 'scan', scan));
     try {
-      const { code, width, cells, relay } = await rpc('device/code');
-      const expire = () => rpc('device/expire', { code }).catch(() => {});
+      const { code, room, width, cells, relay } = await rpc('device/code');
+      const expire = () => rpc('device/expire', { room }).catch(() => {});
       if (!area.isConnected || !p.open) return expire();
       if (relay) note?.append(' 已启用跨网配对，直连不可用时通过加密中继连接。');
-      invite = code;
+      invite = room;
       pairing = { box, outgoing: false };
       const canvas = node('canvas');
       canvas.width = canvas.height = (width + 8) * 6;
@@ -618,13 +619,13 @@ const devices = (() => {
       for (let i = 0; i < cells.length; i++)
         if (cells[i] === '1')
           ctx.fillRect((4 + (i % width)) * 6, (4 + Math.floor(i / width)) * 6, 6, 6);
-      const digits = node('strong', code.slice(-6).match(/.{3}/g).join(' '), 'pair-code');
+      const digits = node('strong', code.match(/.{3}/g).join(' '), 'pair-code');
       area.replaceChildren(canvas, digits);
       const duration = 120000;
       const deadline = Date.now() + duration;
       const ring = mobile && $('context').querySelector('svg').cloneNode(true);
       if (ring) digits.append(ring);
-      else area.append(node('small', '2 分钟有效 · 请勿分享二维码或数字'));
+      area.append(node('small', mobile ? 'PIN 仅限同一局域网' : 'PIN 仅限同一局域网 · 2 分钟有效 · 请勿分享'));
       let timer;
       const stop = () => {
         clearTimeout(timer);
@@ -705,15 +706,15 @@ const devices = (() => {
     }
   }
   function invitation(url) {
-    const match = /^pie:\/\/pair\/([^/]+)\/(\d{12})\/([\w-]{43})$/.exec(url);
-    if (!match) throw Error('请扫描 Pie 的设备配对二维码。');
+    const match = /^pie:\/\/pair\/v2\/([^/]+)\/([a-f0-9]{64})\/([a-f0-9]{64})\/([\w-]{43})$/.exec(url);
+    if (!match) throw Error('二维码无效，请将两端 Pie 更新到最新版后重新扫码。');
     const addresses = match[1].split(',');
     if (
       addresses.length > 2 ||
       !addresses.every((a) => /^(?:[\d.]+|\[[\da-f:]+\]):\d{1,5}$/i.test(a))
     )
       throw Error('无效的设备地址');
-    return { address: addresses[0], fallback: addresses[1], code: match[2], key: match[3] };
+    return { address: addresses[0], fallback: addresses[1], room: match[2], secret: match[3], key: match[4] };
   }
   async function nativePair() {
     const box = p.querySelector('.device-content');
@@ -794,8 +795,16 @@ const devices = (() => {
         let pixels = '';
         for (let i = 0; i < rgb.length; i += 4) pixels += String.fromCharCode(rgb[i + 1]);
         const url = await rpc('device/scan', { pixels: btoa(pixels) });
-        if (url?.startsWith('pie://pair/') && box.isConnected && p.open)
-          return join(sheet('连接设备', { back: true }), invitation(url));
+        if (url?.startsWith('pie://pair/') && box.isConnected && p.open) {
+          let params;
+          try {
+            params = invitation(url);
+          } catch (e) {
+            error(sheet('扫码配对', { back: true }), e);
+            return;
+          }
+          return join(sheet('连接设备', { back: true }), params);
+        }
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     } catch (e) {

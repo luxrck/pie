@@ -21,9 +21,12 @@ use tokio::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 const DISCOVERY: u16 = 39471;
-const OFFER: &[u8] = b"pie/3 discover";
+const OFFER: &[u8] = b"pie/4 discover";
 const RELAY: &str = "transit.magic-wormhole.io:4001";
 const PROBE: u8 = 3;
+const PIN: u8 = 4;
+const QR: u8 = 5;
+const LIFETIME: Duration = Duration::from_secs(120);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const MAX: usize = 48 * 1024 * 1024;
 
@@ -63,12 +66,58 @@ struct Link {
     stop: Cancel,
     outgoing: bool,
 }
+#[derive(Clone, PartialEq)]
+struct Credential {
+    mode: u8,
+    room: String,
+    secret: String,
+}
+
+struct Pending {
+    request: String,
+    decision: Option<oneshot::Sender<bool>>,
+    stop: Cancel,
+}
+
 struct Invite {
-    code: String,
+    pin: Credential,
+    qr: Credential,
     expires: Instant,
     tries: u8,
-    pending: Option<(String, oneshot::Sender<bool>)>,
     stop: Cancel,
+}
+
+impl Invite {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            pin: Credential {
+                mode: PIN,
+                room: random_code()?,
+                secret: random_code()?,
+            },
+            qr: Credential {
+                mode: QR,
+                room: ticket()?,
+                secret: ticket()?,
+            },
+            expires: Instant::now() + LIFETIME,
+            tries: 0,
+            stop: Cancel::new(),
+        })
+    }
+
+    fn claim(&mut self, mode: u8, offered: Option<&str>, lan: bool) -> Result<Credential> {
+        if self.expires <= Instant::now() || self.tries >= 5 {
+            return Err("配对码已失效".into());
+        }
+        let credential = match mode {
+            PIN if lan && offered.is_none() => &self.pin,
+            QR if offered.is_none_or(|room| room == self.qr.room) => &self.qr,
+            _ => return Err("无效的配对方式".into()),
+        };
+        self.tries += 1;
+        Ok(credential.clone())
+    }
 }
 
 impl Drop for Invite {
@@ -87,7 +136,7 @@ struct State {
     links: BTreeMap<String, Link>,
     connecting: BTreeSet<String>,
     invite: Option<Invite>,
-    pairing: Option<(String, Cancel)>,
+    pairing: Option<Pending>,
 }
 pub(super) struct Devices {
     options: Arc<Options>,
@@ -159,11 +208,35 @@ fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-// The public meeting number has no authentication role. Neither the PAKE
-// password nor a device key is ever sent to the transit service.
-fn meeting(code: &str) -> String {
-    format!("70696501{:0>56}", &code[..6])
+// A private IP alone doesn't imply LAN reachability. Check the actual connected
+// interface on both ends, including on networks with global IPv6 addresses.
+fn on_link(local: Option<IpAddr>, peer: IpAddr) -> bool {
+    if peer.is_unspecified() || peer.is_multicast() || peer.is_loopback() {
+        return false;
+    }
+    if_addrs::get_if_addrs().is_ok_and(|interfaces| {
+        interfaces.iter().any(|i| {
+            i.is_oper_up()
+                && !i.is_p2p
+                && !i.is_loopback()
+                && local.is_none_or(|ip| ip == i.ip())
+                && same_subnet(&i.addr, peer)
+        })
+    })
 }
+
+fn same_subnet(addr: &if_addrs::IfAddr, peer: IpAddr) -> bool {
+    match (addr, peer) {
+        (if_addrs::IfAddr::V4(a), IpAddr::V4(ip)) => {
+            a.prefixlen > 0 && (a.ip & a.netmask) == (ip & a.netmask) && Some(ip) != a.broadcast
+        }
+        (if_addrs::IfAddr::V6(a), IpAddr::V6(ip)) => {
+            a.prefixlen > 0 && (a.ip & a.netmask) == (ip & a.netmask)
+        }
+        _ => false,
+    }
+}
+
 fn ticket() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
@@ -369,22 +442,29 @@ impl Devices {
                 let addrs = addresses(&self.listen().await?)?;
                 let address = addrs[0];
                 let fallback = addrs.get(1);
-                let code = format!("{}{}", random_code()?, random_code()?);
+                let invite = Invite::new()?;
+                let room = invite.qr.room.clone();
+                let code = invite.pin.secret.clone();
+                #[cfg(target_vendor = "apple")]
+                let lan = invite.pin.room.clone();
                 let public = key(&self.state.lock_ok().book.public);
                 let endpoints = addrs
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(",");
-                let qr = qrcode::QrCode::new(format!("pie://pair/{endpoints}/{code}/{public}"))?;
-                let stop = Cancel::new();
-                self.state.lock_ok().invite = Some(Invite {
-                    code: code.clone(),
-                    expires: Instant::now() + Duration::from_secs(120),
-                    tries: 0,
-                    pending: None,
-                    stop: stop.clone(),
-                });
+                let qr = qrcode::QrCode::new(format!(
+                    "pie://pair/v2/{endpoints}/{room}/{}/{public}",
+                    invite.qr.secret
+                ))?;
+                let stop = invite.stop.clone();
+                {
+                    let mut s = self.state.lock_ok();
+                    if let Some(old) = s.pairing.take() {
+                        old.stop.cancel();
+                    }
+                    s.invite = Some(invite);
+                }
                 #[cfg(target_vendor = "apple")]
                 if self.discovery {
                     let addr = addrs
@@ -392,18 +472,18 @@ impl Devices {
                         .find(|a| a.is_ipv4())
                         .copied()
                         .unwrap_or(address);
-                    if let Some(service) = super::bonjour::advertise(&code[..6], addr, 0) {
+                    if let Some(service) = super::bonjour::advertise(&lan, addr, 0) {
                         let cancel = stop.clone();
                         tokio::spawn(async move {
-                            let _ = timeout(Duration::from_secs(120), cancel.cancelled()).await;
+                            let _ = timeout(LIFETIME, cancel.cancelled()).await;
                             drop(service);
                         });
                     }
                 }
                 if self.relay.is_some() {
                     let d = self.clone();
-                    let pin = code.clone();
-                    tokio::spawn(async move { d.offer(pin, stop).await });
+                    let token = room.clone();
+                    tokio::spawn(async move { d.offer(token, stop).await });
                 }
                 let cells = qr
                     .to_colors()
@@ -411,93 +491,131 @@ impl Devices {
                     .map(|c| if c == qrcode::Color::Dark { '1' } else { '0' })
                     .collect::<String>();
                 Ok(
-                    json!({"address":address,"fallback":fallback,"code":code,"cells":cells,"width":qr.width(),"relay":self.relay.is_some()}),
+                    json!({"room":room,"address":address,"fallback":fallback,"code":code,"cells":cells,"width":qr.width(),"relay":self.relay.is_some()}),
                 )
             }
             "device/expire" => {
                 let mut s = self.state.lock_ok();
-                if s.invite.as_ref().is_some_and(|i| p["code"] == i.code) {
+                if s.invite.as_ref().is_some_and(|i| p["room"] == i.qr.room) {
                     s.invite = None;
                 }
                 Ok(json!({}))
             }
             "device/confirm" => {
                 let mut s = self.state.lock_ok();
-                let invite = s
-                    .invite
+                let pending = s
+                    .pairing
                     .as_mut()
-                    .filter(|i| {
-                        i.expires > Instant::now()
-                            && i.pending
-                                .as_ref()
-                                .is_some_and(|(id, _)| p["request"] == *id)
-                    })
+                    .filter(|i| p["request"] == i.request && !i.stop.is_cancelled())
                     .ok_or("配对请求已失效")?;
-                let (_, tx) = invite.pending.take().unwrap();
-                s.invite = None;
-                tx.send(p["allow"] == true).map_err(|_| "配对请求已结束")?;
+                pending
+                    .decision
+                    .take()
+                    .ok_or("已确认配对请求")?
+                    .send(p["allow"] == true)
+                    .map_err(|_| "配对请求已结束")?;
                 Ok(json!({}))
             }
             "device/cancel" => {
-                let mut s = self.state.lock_ok();
-                if let Some((id, stop)) = &s.pairing
-                    && p["request"] == *id
+                let s = self.state.lock_ok();
+                if let Some(pending) = &s.pairing
+                    && p["request"] == pending.request
                 {
-                    stop.cancel();
-                    s.pairing = None;
+                    pending.stop.cancel();
                 }
                 Ok(json!({}))
             }
             "device/pair" => {
-                let code = p["code"].as_str().ok_or("请输入配对码")?;
-                if !matches!(code.len(), 6 | 12) || !code.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("请输入六位配对码".into());
-                }
-                let parse = |s: &str| {
-                    s.parse::<SocketAddr>()
-                        .ok()
-                        .filter(|a| {
-                            a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast()
-                        })
-                        .ok_or("二维码无效，请重新扫描")
-                };
-                self.listen().await?;
-                // QR carries the public room + the six private digits. For manual
-                // pairing only the room travels over discovery, never the PIN.
-                let full;
-                let (addr, code) = if code.len() == 6 {
+                let (mut socket, route, credential, known) = if let Some(code) = p.get("code") {
+                    let pin = code
+                        .as_str()
+                        .filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()))
+                        .filter(|_| p.as_object().is_some_and(|m| m.len() == 1))
+                        .ok_or("请输入六位配对码")?;
+                    self.listen().await?;
                     let (addr, room) = self.discover().await?;
-                    full = format!("{room}{code}");
-                    (Some(addr), full.as_str())
+                    let missing = "PIN 仅限同一局域网，请检查网络或扫码配对";
+                    if !on_link(None, addr.ip()) {
+                        return Err(missing.into());
+                    }
+                    let (socket, route) = Self::direct(addr, None).await.map_err(|_| missing)?;
+                    if !on_link(Some(socket.local_addr()?.ip()), socket.peer_addr()?.ip()) {
+                        return Err(missing.into());
+                    }
+                    (
+                        socket,
+                        route,
+                        Credential {
+                            mode: PIN,
+                            room,
+                            secret: pin.into(),
+                        },
+                        None,
+                    )
                 } else {
-                    (p["address"].as_str().map(parse).transpose()?, code)
-                };
-                let fallback = p["fallback"].as_str().map(parse).transpose()?;
-                let known = p["key"].as_str();
-                let direct = match addr {
-                    Some(a) => Self::direct(a, fallback).await.ok(),
-                    None => None,
-                };
-                let (mut socket, route) = match direct {
-                    Some(d) => d,
-                    None => {
-                        let server = self
-                            .relay
-                            .as_deref()
-                            .ok_or("未找到正在配对的设备，请检查网络或重新扫码")?;
-                        let socket =
-                            timeout(Duration::from_secs(18), transit(server, &meeting(code)))
+                    use base64::Engine;
+                    let invalid = "二维码无效，请重新扫描";
+                    let parse = |s: &str| {
+                        s.parse::<SocketAddr>()
+                            .ok()
+                            .filter(|a| {
+                                a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast()
+                            })
+                            .ok_or(invalid)
+                    };
+                    let address = parse(p["address"].as_str().ok_or(invalid)?)?;
+                    let fallback = p["fallback"].as_str().map(parse).transpose()?;
+                    let token = |field: &str| {
+                        p[field]
+                            .as_str()
+                            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .ok_or(invalid)
+                    };
+                    let room = token("room")?;
+                    let secret = token("secret")?;
+                    if room == secret {
+                        return Err(invalid.into());
+                    }
+                    let known = p["key"]
+                        .as_str()
+                        .filter(|k| {
+                            k.len() == 43
+                                && base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                    .decode(k)
+                                    .is_ok_and(|bytes| bytes.len() == 32)
+                        })
+                        .ok_or(invalid)?;
+                    self.listen().await?;
+                    let (socket, route) = match Self::direct(address, fallback).await {
+                        Ok(d) => d,
+                        Err(_) => {
+                            let server = self
+                                .relay
+                                .as_deref()
+                                .ok_or("未找到正在配对的设备，请检查网络或重新扫码")?;
+                            let socket = timeout(Duration::from_secs(18), transit(server, room))
                                 .await
                                 .map_err(|_| "未找到设备，请确认对方仍停留在配对页，配对码未过期")?
                                 .map_err(|_| "无法连接中继，请检查网络或在同一网络扫码")?;
-                        (socket, Route::Relay)
-                    }
+                            (socket, Route::Relay)
+                        }
+                    };
+                    (
+                        socket,
+                        route,
+                        Credential {
+                            mode: QR,
+                            room: room.into(),
+                            secret: secret.into(),
+                        },
+                        Some(known),
+                    )
                 };
-                socket.write_u8(2).await?;
+                socket.write_u8(credential.mode).await?;
                 let id = self
-                    .authenticate(socket, true, Some(code), known, route)
+                    .authenticate(socket, true, Some(&credential), known, route)
                     .await
-                    .map_err(|_| "配对未完成，请检查配对码并在出码端确认")?;
+                    .map_err(|_| "配对未完成，请检查配对码并在两端确认")?;
                 Ok(json!({"device":id}))
             }
             "device/remove" => {
@@ -575,15 +693,15 @@ impl Devices {
                     _=d.out.stop.cancelled()=>break,
                     packet=socket.recv_from(&mut buf)=>{
                         let Ok((len,from))=packet else{break};
-                        if &buf[..len] != OFFER { continue; }
+                        if &buf[..len] != OFFER || !on_link(None, from.ip()) { continue; }
                         let mut reply = [0; 8];
                         reply[..2].copy_from_slice(&port.to_be_bytes());
                         {
                             let state = d.state.lock_ok();
                             let Some(invite) = state.invite.as_ref().filter(|i|
-                                i.expires > Instant::now() && i.tries < 5 && i.pending.is_none()
+                                i.expires > Instant::now() && i.tries < 5 && state.pairing.is_none()
                             ) else { continue };
-                            reply[2..].copy_from_slice(&invite.code.as_bytes()[..6]);
+                            reply[2..].copy_from_slice(invite.pin.room.as_bytes());
                         }
                         let _ = socket.send_to(&reply, from).await;
                     }
@@ -628,18 +746,17 @@ impl Devices {
         .await
         .map_err(|_| missing)?
     }
-    async fn offer(self: Arc<Self>, code: String, stop: Cancel) {
+    async fn offer(self: Arc<Self>, token: String, stop: Cancel) {
         let Some(server) = self.relay.as_deref() else {
             return;
         };
-        let token = meeting(&code);
         loop {
             let remaining = {
                 let s = self.state.lock_ok();
                 let Some(i) = s
                     .invite
                     .as_ref()
-                    .filter(|i| i.code == code && i.tries < 5 && i.pending.is_none())
+                    .filter(|i| i.qr.room == token && i.tries < 5 && s.pairing.is_none())
                 else {
                     return;
                 };
@@ -654,7 +771,7 @@ impl Devices {
                 result=timeout(remaining,transit(server,&token))=>result,
             };
             if let Ok(Ok(socket)) = stream {
-                let _ = self.accept(socket, Some(&code)).await;
+                let _ = self.accept(socket, Some(&token)).await;
             }
             tokio::select! {_=stop.cancelled()=>return,_=tokio::time::sleep(Duration::from_secs(3))=>{}}
         }
@@ -780,29 +897,26 @@ impl Devices {
             socket.write_u8(PROBE).await?;
             mode = timeout(HANDSHAKE, socket.read_u8()).await??;
         }
-        let code = match mode {
+        let credential = match mode {
             0 if offered.is_none() => None,
-            2 => {
+            QR | PIN => {
+                let lan = mode == PIN
+                    && self.discovery
+                    && offered.is_none()
+                    && on_link(Some(socket.local_addr()?.ip()), socket.peer_addr()?.ip());
                 let mut s = self.state.lock_ok();
-                let i = s
-                    .invite
-                    .as_mut()
-                    .filter(|i| {
-                        i.expires > Instant::now()
-                            && i.tries < 5
-                            && i.pending.is_none()
-                            && offered.is_none_or(|pin| pin == i.code)
-                    })
-                    .ok_or("配对码已失效")?;
-                i.tries += 1;
-                Some(i.code.clone())
+                if s.pairing.is_some() {
+                    return Err("已有配对请求".into());
+                }
+                let invite = s.invite.as_mut().ok_or("配对码已失效")?;
+                Some(invite.claim(mode, offered, lan)?)
             }
             _ => return Err("无效的连接".into()),
         };
         self.authenticate(
             socket,
             false,
-            code.as_deref(),
+            credential.as_ref(),
             None,
             if offered.is_some() {
                 Route::Relay
@@ -816,7 +930,7 @@ impl Devices {
         self: &Arc<Self>,
         mut socket: TcpStream,
         outgoing: bool,
-        code: Option<&str>,
+        credential: Option<&Credential>,
         known: Option<&str>,
         route: Route,
     ) -> Result<String> {
@@ -829,10 +943,10 @@ impl Devices {
         };
         let (mut cipher, id, request) = timeout(HANDSHAKE, async {
             // Only a PAKE session key, never the pairing code, is a Noise PSK.
-            let psk = if let Some(code) = code {
+            let psk = if let Some(c) = credential {
                 let (p, msg) = Spake2::<Ed25519Group>::start_symmetric(
-                    &Password::new(code.as_bytes()),
-                    &Identity::new(b"pie/pair/1"),
+                    &Password::new(c.secret.as_bytes()),
+                    &Identity::new(format!("pie/pair/2/{}/{}", c.mode, c.room).as_bytes()),
                 );
                 write_packet(&mut socket, &msg).await?;
                 Some(
@@ -870,7 +984,7 @@ impl Devices {
                 let s = self.state.lock_ok();
                 if id == key(&s.book.public)
                     || known.is_some_and(|k| id != k)
-                    || code.is_none() && !s.book.peers.contains_key(&id)
+                    || credential.is_none() && !s.book.peers.contains_key(&id)
                 {
                     return Err("设备未配对或身份已改变".into());
                 }
@@ -880,44 +994,13 @@ impl Devices {
         })
         .await??;
         let mut buf = vec![0; 65535];
-        // Share a fresh, unrelated reconnect ticket only inside the authenticated hello.
-        let ticket = if code.is_some() && !outgoing && self.relay.is_some() {
-            Some(ticket()?)
-        } else {
-            None
-        };
+        // Exchange names before consent, never a reconnect ticket or RPC traffic.
         let hello = serde_json::to_vec(
-            &json!({"name":self.name,"port":port,"phone":cfg!(any(target_os="ios",target_os="android")),"relay":ticket,"transit":self.relay.is_some()}),
+            &json!({"name":self.name,"port":port,"phone":cfg!(any(target_os="ios",target_os="android")),"transit":self.relay.is_some()}),
         )?;
-        // Withhold our encrypted hello until the person displaying the QR approves.
-        let approval = !outgoing && code.is_some();
-        if !approval {
-            let n = cipher.write_message(&hello, &mut buf)?;
-            write_packet(&mut socket, &buf[..n]).await?;
-        }
-        let packet = if outgoing && code.is_some() {
-            let stop = Cancel::new();
-            {
-                let mut s = self.state.lock_ok();
-                if let Some((_, old)) = s.pairing.replace((request.clone(), stop.clone())) {
-                    old.cancel();
-                }
-            }
-            self.out.send(json!({"jsonrpc":"2.0","method":"device/pairing","params":{"request":request,"outgoing":true}}));
-            let response = tokio::select! {
-                r=timeout(Duration::from_secs(120),read_packet(&mut socket))=>r,
-                _=stop.cancelled()=>return Err("取消配对".into()),
-                _=self.out.stop.cancelled()=>return Err("连接已关闭".into())
-            };
-            let mut s = self.state.lock_ok();
-            if !s.pairing.as_ref().is_some_and(|(r, _)| r == &request) || stop.is_cancelled() {
-                return Err("取消配对".into());
-            }
-            s.pairing = None;
-            response??
-        } else {
-            timeout(HANDSHAKE, read_packet(&mut socket)).await??
-        };
+        let n = cipher.write_message(&hello, &mut buf)?;
+        write_packet(&mut socket, &buf[..n]).await?;
+        let packet = timeout(HANDSHAKE, read_packet(&mut socket)).await??;
         let n = cipher.read_message(&packet, &mut buf)?;
         let remote: Value = serde_json::from_slice(&buf[..n])?;
         let name = label(remote["name"].as_str().ok_or("缺少设备名")?)?;
@@ -929,53 +1012,65 @@ impl Devices {
                     .filter(|n| *n != 0)
                     .ok_or("无效端口")?,
             );
-            if let Some(code) = code {
-                let (tx, rx) = oneshot::channel();
-                let remaining = {
-                    let mut s = self.state.lock_ok();
-                    let i = s
-                        .invite
-                        .as_mut()
-                        .filter(|i| {
-                            i.code == code && i.expires > Instant::now() && i.pending.is_none()
-                        })
-                        .ok_or("配对码已失效")?;
-                    i.pending = Some((request.clone(), tx));
-                    i.expires.saturating_duration_since(Instant::now())
-                };
-                self.out.send(json!({"jsonrpc":"2.0","method":"device/pairing","params":{"request":request,"device":id,"name":name,"address":matches!(route, Route::Direct(_)).then_some(addr),"outgoing":false}}));
-                let accepted = tokio::select! {
-                    r=timeout(remaining,rx)=>matches!(r,Ok(Ok(true))),
-                    _=socket.read_u8()=>false,
-                    _=self.out.stop.cancelled()=>false,
-                };
-                if !accepted {
-                    let mut s = self.state.lock_ok();
-                    if s.invite
-                        .as_ref()
-                        .is_some_and(|i| i.pending.as_ref().is_some_and(|(r, _)| r == &request))
-                    {
-                        s.invite = None;
-                    }
-                    self.out.send(json!({"jsonrpc":"2.0","method":"device/expired","params":{"request":request}}));
-                    return Err("配对已取消".into());
-                }
-                let n = cipher.write_message(&hello, &mut buf)?;
-                write_packet(&mut socket, &buf[..n]).await?;
-            }
         }
         let old = self.state.lock_ok().book.peers.get(&id).cloned();
-        let relay = if code.is_none() {
-            old.as_ref().and_then(|p| p.relay.clone())
-        } else if self.relay.is_none() || remote["transit"] != true {
-            None
-        } else if outgoing {
-            remote["relay"]
-                .as_str()
-                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(str::to_owned)
+        let relay = if let Some(c) = credential {
+            let (tx, rx) = oneshot::channel();
+            let (stop, remaining) = {
+                let mut s = self.state.lock_ok();
+                if s.pairing.is_some() {
+                    return Err("已有配对请求".into());
+                }
+                let (stop, remaining) = if outgoing {
+                    s.invite = None;
+                    (Cancel::new(), LIFETIME)
+                } else {
+                    let i = s
+                        .invite
+                        .as_ref()
+                        .filter(|i| (c == &i.pin || c == &i.qr) && i.expires > Instant::now())
+                        .ok_or("配对码已失效")?;
+                    (
+                        i.stop.clone(),
+                        i.expires.saturating_duration_since(Instant::now()),
+                    )
+                };
+                s.pairing = Some(Pending {
+                    request: request.clone(),
+                    decision: Some(tx),
+                    stop: stop.clone(),
+                });
+                (stop, remaining)
+            };
+            self.out
+                .send(json!({"jsonrpc":"2.0","method":"device/pairing","params":{
+                    "request":request,"device":id,"name":name,"outgoing":outgoing,
+                    "address":matches!(route, Route::Direct(_)).then_some(addr)
+                }}));
+            let transit = self.relay.is_some() && remote["transit"] == true;
+            let result = tokio::select! {
+                biased;
+                _=stop.cancelled()=>Err("配对已取消".into()),
+                _=self.out.stop.cancelled()=>Err("连接已关闭".into()),
+                r=timeout(remaining, consent(&mut socket, &mut cipher, rx, outgoing, transit)) =>
+                    r.unwrap_or_else(|_| Err("配对已超时".into())),
+            };
+            {
+                let mut s = self.state.lock_ok();
+                if !s.pairing.as_ref().is_some_and(|i| i.request == request) {
+                    return Err("配对已取消".into());
+                }
+                s.pairing = None;
+                s.invite = None;
+            }
+            if result.is_err() {
+                self.out.send(
+                    json!({"jsonrpc":"2.0","method":"device/expired","params":{"request":request}}),
+                );
+            }
+            result?
         } else {
-            ticket
+            old.as_ref().and_then(|p| p.relay.clone())
         };
         let (address, fallback) = match route {
             Route::Direct(alternate) => {
@@ -1005,14 +1100,10 @@ impl Devices {
         let stop = Cancel::new();
         {
             let mut s = self.state.lock_ok();
-            if code.is_some() {
-                if outgoing {
-                    s.invite = None;
-                }
-            } else if !s.book.peers.contains_key(&id) {
+            if credential.is_none() && !s.book.peers.contains_key(&id) {
                 return Err("设备已移除".into());
             }
-            if code.is_none()
+            if credential.is_none()
                 && let Some(old) = s.links.get(&id)
             {
                 // Both devices may reconnect simultaneously. Keep the same socket on both ends.
@@ -1139,6 +1230,75 @@ impl Devices {
     }
 }
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+// The scanner sends consent first on the wire. Either user may tap first.
+// The issuer releases the reconnect ticket only after both users have agreed.
+async fn consent(
+    socket: &mut TcpStream,
+    cipher: &mut snow::TransportState,
+    decision: oneshot::Receiver<bool>,
+    outgoing: bool,
+    transit: bool,
+) -> Result<Option<String>> {
+    let mut buf = [0; 128];
+    let local = async {
+        if decision.await != Ok(true) {
+            return Err::<(), Error>("已拒绝配对".into());
+        }
+        Ok(())
+    };
+    if !outgoing {
+        // Keep monitoring disconnects if the scanner approved before the issuer.
+        tokio::pin!(local);
+        let mut read = Box::pin(read_packet(socket));
+        let packet = tokio::select! {
+            r = &mut local => {
+                r?;
+                read.await?
+            }
+            r = &mut read => {
+                let packet = r?;
+                drop(read);
+                tokio::select! {
+                    r = local => r?,
+                    _ = socket.read_u8() => return Err("配对已取消".into()),
+                }
+                packet
+            }
+        };
+        let n = cipher.read_message(&packet, &mut buf)?;
+        if &buf[..n] != b"allow" {
+            return Err("未获得对方授权".into());
+        }
+        let token = transit.then(ticket).transpose()?;
+        let n = cipher.write_message(token.as_deref().unwrap_or("allow").as_bytes(), &mut buf)?;
+        write_packet(socket, &buf[..n]).await?;
+        let packet = read_packet(socket).await?;
+        let n = cipher.read_message(&packet, &mut buf)?;
+        if &buf[..n] != b"ack" {
+            return Err("配对未确认".into());
+        }
+        return Ok(token);
+    }
+    tokio::select! {
+        r=local=>r?,
+        _=socket.read_u8()=>return Err("配对已取消".into()),
+    }
+    let n = cipher.write_message(b"allow", &mut buf)?;
+    write_packet(socket, &buf[..n]).await?;
+    let packet = read_packet(socket).await?;
+    let n = cipher.read_message(&packet, &mut buf)?;
+    let token = match &buf[..n] {
+        b"allow" if !transit => None,
+        bytes if transit && n == 64 && bytes.iter().all(u8::is_ascii_hexdigit) => {
+            Some(std::str::from_utf8(bytes)?.to_owned())
+        }
+        _ => return Err("未获得对方授权".into()),
+    };
+    let n = cipher.write_message(b"ack", &mut buf)?;
+    write_packet(socket, &buf[..n]).await?;
+    Ok(token)
+}
+
 async fn write_packet(w: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
     w.write_u16(data.len().try_into()?).await?;
     w.write_all(data).await?;
@@ -1273,5 +1433,58 @@ impl Devices {
             d.offline(&peer, &tx)
         });
         Ok(json!({"device":id}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_requires_a_direct_local_connection() {
+        let mut invite = Invite::new().unwrap();
+        let room = invite.qr.room.clone();
+        assert!(invite.claim(PIN, None, false).is_err());
+        assert!(invite.claim(PIN, Some(&room), true).is_err());
+        assert!(
+            invite
+                .claim(QR, Some(&invite.pin.room.clone()), false)
+                .is_err()
+        );
+        assert!(invite.claim(2, None, true).is_err());
+        assert_eq!(invite.tries, 0);
+        assert!(invite.claim(PIN, None, true).unwrap() == invite.pin);
+        assert!(invite.claim(QR, Some(&room), false).unwrap() == invite.qr);
+        for _ in 0..3 {
+            assert!(invite.claim(QR, None, false).is_ok());
+        }
+        assert!(invite.claim(PIN, None, true).is_err());
+        assert!(invite.claim(QR, None, false).is_err());
+        let mut expired = Invite::new().unwrap();
+        expired.expires = Instant::now();
+        assert!(expired.claim(PIN, None, true).is_err());
+        assert!(expired.claim(QR, None, true).is_err());
+    }
+
+    #[test]
+    fn lan_uses_interface_masks_for_both_address_families() {
+        let v4 = if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+            ip: "192.168.1.2".parse().unwrap(),
+            netmask: "255.255.255.128".parse().unwrap(),
+            prefixlen: 25,
+            broadcast: Some("192.168.1.127".parse().unwrap()),
+        });
+        assert!(same_subnet(&v4, "192.168.1.3".parse().unwrap()));
+        assert!(!same_subnet(&v4, "192.168.1.127".parse().unwrap()));
+        assert!(!same_subnet(&v4, "192.168.1.130".parse().unwrap()));
+        let v6 = if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+            ip: "2001:db8:2::1".parse().unwrap(),
+            netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+            prefixlen: 64,
+            broadcast: None,
+        });
+        assert!(same_subnet(&v6, "2001:db8:2::2".parse().unwrap()));
+        assert!(!same_subnet(&v6, "2001:db8:2:1::2".parse().unwrap()));
+        assert!(!same_subnet(&v6, "192.168.1.3".parse().unwrap()));
     }
 }
