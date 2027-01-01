@@ -962,7 +962,9 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.tap('#composer', { position: {x: 88, y: 6} });
   assert.ok(await phone.evaluate(() => document.activeElement === $('input')));
   await phone.click('#host');
-  await phone.getByText('管理设备', {exact: true}).click();
+  const addDevice = () => phone.getByText('添加设备', { exact: true }).click();
+  assert.deepEqual(await phone.locator('.device-content > button').allTextContents(), ['添加设备']);
+  await addDevice();
   await phone.getByText('共享配置', { exact: true }).click();
   await phone.getByText('选择共享文件夹').click();
   await phone.getByText('写入本机设置').click();
@@ -978,6 +980,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.click('#host');
   assert.equal(await phone.locator('.device-tabs, .device-code').count(), 0);
   assert.doesNotMatch(await phone.locator('#panel').innerText(), /SSH|端口|主机名/);
+  await addDevice();
   await phone.getByText('输入配对码', { exact: true }).click();
   assert.equal(await phone.evaluate(() => window.camera), false);
   assert.equal(await phone.locator('#panel input').count(), 0);
@@ -1014,6 +1017,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(decoded.split('/')[4].slice(-6), code);
   assert.match(decoded.split('/')[5], /^[\w-]{43}$/);
   await phone.click('#host');
+  await addDevice();
   await android.click('#host');
   // Keep the permission prompt pending to check the full-screen camera layout.
   await android.evaluate(() => {
@@ -1068,6 +1072,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await mac.getByText('完成', { exact: true }).click();
   await phone.fill('#input', 'phone draft');
   await phone.click('#host');
+  assert.equal(await phone.locator('.device-status.online').count(), 2);
   await phone.locator('.device-row').nth(1).click();
   await phone.waitForSelector('.session');
   assert.equal(await phone.locator('#cwd').isVisible(), true);
@@ -1121,13 +1126,58 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.waitForFunction(() => current && current.title === '共享对话');
   assert.equal(await phone.inputValue('#input'), 'remote draft');
   await phone.click('#host');
-  await phone.getByText('管理设备', { exact: true }).click();
-  await phone.locator('.device-row').click();
-  await phone.getByRole('button', { name: '移除设备', exact: true }).click();
+  const deviceRows = phone.locator('.device-item');
+  const deviceIds = () => deviceRows.evaluateAll(rows => rows.map(row => row.dataset.id));
+  const [, remote] = await deviceIds();
+  const handle = deviceRows.nth(1).locator('.icon');
+  await handle.waitFor();
+  await phone.evaluate(() => Promise.all($('panel').getAnimations().map(a => a.finished)));
+  const grip = await handle.boundingBox();
+  const point = { x: grip.x + grip.width / 2, y: grip.y + grip.height / 2 };
+  const finger = (type, coord) => touch.send('Input.dispatchTouchEvent', {
+    type, touchPoints: coord ? [coord] : [],
+  });
+  await finger('touchStart', point);
+  await finger('touchMove', { x: point.x, y: point.y - grip.height });
+  await phone.waitForFunction(() => document.querySelector('.moving')?.style.transform.includes('-'));
+  await phone.evaluate(async () => {
+    const state = await rpc('device/list');
+    window.events.onmessage({ method: 'device/changed', params: state });
+  });
+  assert.equal(await phone.locator('.moving').count(), 1);
+  await finger('touchEnd');
+  assert.deepEqual(await deviceIds(), [remote, '']);
+  await phone.keyboard.press('Escape');
+  await phone.waitForSelector('#panel', { state: 'hidden' });
+  await phone.click('#host');
+  assert.deepEqual(await deviceIds(), [remote, '']);
+  const remove = phone.getByRole('button', { name: '删除设备', exact: true });
+  async function holdDevice(row) {
+    await phone.evaluate(() => Promise.all($('panel').getAnimations().map(a => a.finished)));
+    const item = await row.boundingBox();
+    await finger('touchStart', { x: 95, y: item.y + item.height / 2 });
+    await remove.waitFor();
+    await finger('touchEnd');
+  }
+  await holdDevice(deviceRows.first());
+  await remove.click();
   await phone.waitForFunction(
-    () => !connecting && !devices.selected && !document.querySelector('.device-row'),
+    () => !connecting && !devices.selected && document.querySelectorAll('.device-row').length === 1,
   );
+  assert.deepEqual(await deviceIds(), ['']);
   assert.equal(await phone.inputValue('#input'), 'phone draft');
+  await phone.evaluate(() => {
+    const devices = [
+      { id: 'waiting', name: 'Remote', connecting: true },
+      { id: 'away', name: 'Offline' },
+    ];
+    window.events.onmessage({ method: 'device/changed', params: { name: 'iPhone', devices } });
+  });
+  assert.equal(await deviceRows.nth(1).locator('.spinner').count(), 1);
+  const away = phone.getByRole('button', { name: 'Offline，离线' });
+  await holdDevice(away);
+  await phone.getByRole('button', {name: '取消', exact: true}).click();
+  await addDevice();
   await phone.getByText('显示本机配对码').click();
   await phone.waitForSelector('.pair-code');
   assert.equal(await phone.locator('.device-tabs').count(), 0);

@@ -152,7 +152,7 @@ App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后�
 
 | 本机方法 | 作用 |
 | --- | --- |
-| `device/list`、`device/changed` | 列出本机名称和各设备的 ID、名称、地址、连接方式、在线状态及连接代次。后者是通知 |
+| `device/list`、`device/changed` | 列出本机名称和各设备的 ID、名称、地址、连接方式、在线状态 `online`、自动重连状态 `connecting` 及连接代次。直连尝试或中继会合后建立连接时 `connecting` 为真，等待中继会合期间为假。后者是通知 |
 | `device/code`、`device/expire` | 生成一次性凭据 `code`（6 位公开会合号和 6 位配对码拼接，只显示后 6 位）、中继启用标志 `relay`、地址 `address`、可选备用地址 `fallback` 和二维码矩阵，或撤销指定 `code` |
 | `device/scan` | 本地识别 400×400 灰度图，`pixels` 为 Base64 |
 | `device/pair` | 手输只传 6 位数字字符串 `code`，局域网发现补齐会合号。扫码自动传完整 `code`、`address`、`key`（主机公钥）和可选 `fallback`。无法直连时尝试中继。等待出码端确认后返回 |

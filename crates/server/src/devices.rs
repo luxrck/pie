@@ -4,7 +4,7 @@ use pie_core::{cancel::Cancel, frontend::LockExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -85,6 +85,7 @@ enum Route {
 struct State {
     book: Book,
     links: BTreeMap<String, Link>,
+    connecting: BTreeSet<String>,
     invite: Option<Invite>,
     pairing: Option<(String, Cancel)>,
 }
@@ -246,6 +247,7 @@ impl Devices {
             state: Mutex::new(State {
                 book,
                 links: Default::default(),
+                connecting: Default::default(),
                 invite: None,
                 pairing: None,
             }),
@@ -294,7 +296,8 @@ impl Devices {
                 json!({
                     "id": id, "phone": p.phone, "name": p.name, "address": p.address,
                     "ssh": p.ssh.is_some(), "key_file": p.ssh.as_ref().is_some_and(|h| !h.identity.is_empty()),
-                    "online": link.is_some(), "generation": link.map(|l| l.generation.to_string())
+                    "online": link.is_some(), "connecting": s.connecting.contains(id),
+                    "generation": link.map(|l| l.generation.to_string())
                 })
             })
             .collect();
@@ -509,6 +512,7 @@ impl Devices {
                     if let Some(l) = s.links.remove(id) {
                         l.stop.cancel()
                     }
+                    s.connecting.remove(id);
                 }
                 self.update();
                 Ok(json!({}))
@@ -684,6 +688,7 @@ impl Devices {
                         id.clone(),
                         tokio::spawn(async move {
                             let _ = dev.resume(&id, peer).await;
+                            dev.connecting(&id, false);
                         }),
                     );
                 }
@@ -695,14 +700,34 @@ impl Devices {
         }
     }
 
+    fn connecting(&self, id: &str, active: bool) {
+        let mut s = self.state.lock_ok();
+        let changed = if active {
+            s.book.peers.contains_key(id)
+                && !s.links.contains_key(id)
+                && s.connecting.insert(id.into())
+        } else {
+            s.connecting.remove(id)
+        };
+        drop(s);
+        if changed {
+            self.update();
+        }
+    }
+
     async fn resume(self: &Arc<Self>, id: &str, peer: Peer) -> Result<()> {
         let direct = match peer.address.parse() {
-            Ok(a) => Self::direct(a, peer.fallback).await.ok(),
+            Ok(a) => {
+                self.connecting(id, true);
+                Self::direct(a, peer.fallback).await.ok()
+            }
             Err(_) => None,
         };
         let (mut stream, outgoing, route) = if let Some((stream, route)) = direct {
             (stream, true, route)
         } else if let (Some(server), Some(token)) = (&self.relay, peer.relay) {
+            // Waiting for a peer at the relay is idle time, not a live connection attempt.
+            self.connecting(id, false);
             let outgoing = {
                 let s = self.state.lock_ok();
                 if s.links.contains_key(id) || !s.book.peers.contains_key(id) {
@@ -711,6 +736,7 @@ impl Devices {
                 key(&s.book.public).as_str() < id
             };
             let stream = timeout(Duration::from_secs(55), transit(server, &token)).await??;
+            self.connecting(id, true);
             (stream, outgoing, Route::Relay)
         } else {
             return Ok(());
@@ -1009,6 +1035,7 @@ impl Devices {
                     return Err(e);
                 }
             }
+            s.connecting.remove(&id);
             if let Some(l) = s.links.insert(
                 id.clone(),
                 Link {

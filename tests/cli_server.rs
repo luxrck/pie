@@ -1284,9 +1284,11 @@ fn code_only_pairing_and_reconnect_through_transit() {
 
     let _host = start(&host);
     let mut b = start(&phone);
-    if b.call("device/list", json!({}))["devices"][0]["online"] != true {
-        assert_eq!(b.until("device/changed")["devices"][0]["online"], true);
+    let mut state = b.call("device/list", json!({}));
+    while state["devices"][0]["online"] != true {
+        state = b.until("device/changed");
     }
+    assert_eq!(state["devices"][0]["connecting"], false);
     assert_ne!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), meeting);
     assert_eq!(
         b.remote(&id, "initialize", json!({}))["result"]["protocol_version"],
@@ -1369,6 +1371,29 @@ fn ipv6_pairing_requires_local_consent_and_an_unexpired_invitation() {
 }
 
 #[test]
+fn device_probe_returns_to_offline_when_the_peer_does_not_answer() {
+    let phone = Sandbox::new("device-state");
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::create_dir_all(&phone.home).unwrap();
+    let book = json!({
+        "private": vec![1; 32], "public": vec![2; 32], "port": 0,
+        "peers": {"test": {"name": "Test", "address": silent.local_addr().unwrap()}}
+    });
+    std::fs::write(phone.home.join("devices.json"), book.to_string()).unwrap();
+    let mut app = Client::with_args(&phone, "http://127.0.0.1:1", &["server", "--app"]);
+    let mut state = app.call("device/list", json!({}));
+    if state["devices"][0]["connecting"] != true {
+        state = app.until("device/changed");
+    }
+    assert_eq!(state["devices"][0]["connecting"], true);
+    assert_eq!(state["devices"][0]["online"], false);
+    drop(silent);
+    let state = app.until("device/changed");
+    assert_eq!(state["devices"][0]["connecting"], false);
+    assert_eq!(state["devices"][0]["online"], false);
+}
+
+#[test]
 fn paired_apps_share_the_live_turn_in_both_directions() {
     let mac = Sandbox::new("mac");
     let phone = Sandbox::new("phone");
@@ -1434,10 +1459,10 @@ fn paired_apps_share_the_live_turn_in_both_directions() {
     let mut b = start(&phone);
     // Reconnection can finish before the initialize response.
     let mut connected = b.call("device/list", json!({}));
-    if connected["devices"][0]["online"] != true {
+    while connected["devices"][0]["online"] != true {
         connected = b.until("device/changed");
     }
-    assert_eq!(connected["devices"][0]["online"], true);
+    assert_eq!(connected["devices"][0]["connecting"], false);
     b.remote(&id, "initialize", json!({}));
     assert_eq!(
         b.remote(&id, "session/resume", key.clone())["result"]["turn_id"],

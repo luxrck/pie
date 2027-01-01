@@ -2088,6 +2088,85 @@ main header:has(#host:not([hidden])) {
   user-select: none;
   -webkit-user-select: none;
 }
+.device-list {
+  max-height: 56dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  -webkit-touch-callout: none;
+}
+.device-item {
+  display: flex;
+  align-items: center;
+  height: 54px;
+  border-radius: 16px;
+  transition: transform 150ms ease;
+}
+.device-item:has(.check) {
+  background: var(--chip);
+}
+.device-item.moving {
+  position: relative;
+  z-index: 1;
+  background: var(--canvas);
+  box-shadow: 0 3px 14px #0002;
+  transition: none;
+}
+.device-item .device-row {
+  flex: 1;
+  height: 100%;
+  min-width: 0;
+  -webkit-touch-callout: none;
+}
+.device-item .icon {
+  width: 46px;
+  height: 100%;
+  touch-action: none;
+  color: var(--weak);
+  cursor: grab;
+}
+.device-item .grip {
+  width: 21px;
+  height: 21px;
+  stroke-width: 2;
+}
+.device-status {
+  position: relative;
+  display: flex;
+}
+.device-status:not(:has(.spinner))::after,
+.ios #panel.devices .device-status .spinner {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--canvas);
+}
+.device-status:not(:has(.spinner))::after {
+  content: '';
+  width: 9px;
+  height: 9px;
+  background: #98989d;
+}
+.device-status.online::after {
+  background: light-dark(#28b653, #30d158);
+}
+.ios #panel.devices .device-status .spinner {
+  width: 13px;
+  height: 13px;
+  background: var(--canvas);
+  stroke: var(--accent);
+  stroke-width: 3;
+  animation: turn 0.85s linear infinite;
+}
+.device-list + .device-link {
+  margin-top: 6px;
+}
+.ios #panel.devices .device-content:has(.device-remove) button {
+  min-height: 50px;
+  font-size: 17px;
+  border-radius: 16px;
+  gap: 8px;
+}
 /* iPhone. Only the controls float over the conversation. Text stays on the page. */
 @media (max-width: 740px) {
   body.ios {
@@ -2376,9 +2455,6 @@ main header:has(#host:not([hidden])) {
   .ios #panel.devices .device-link svg {
     width: 20px;
     height: 20px;
-  }
-  .ios #panel.devices .device-row:has(.check) {
-    background: var(--chip);
   }
   .ios #panel.devices .pair-actions .device-link {
     border-radius: 25px;

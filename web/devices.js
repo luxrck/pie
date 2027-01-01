@@ -18,7 +18,8 @@ const devices = (() => {
     chooser;
   const find = (id) => (id ? peers.find((d) => d.id === id) : local);
   const symbol = (d) => (d.ssh ? 'terminal' : d.phone ? 'phone' : 'laptop');
-  const short = (d) => d.name + (d.online ? '' : ' · 离线');
+  const status = (d) => d.online ? '在线' : d.connecting ? '连接中' : '离线';
+  const short = (d) => d.name + (d.online ? '' : ' · ' + status(d));
 
   function header() {
     const d = find(selected);
@@ -77,10 +78,11 @@ const devices = (() => {
     if (!selected) return;
     const d = find(selected);
     if (!d) return action(() => switchTo(''))();
-    if (!d.online) {
+    const previous = old.find((o) => o.id === selected);
+    if (!d.online && previous?.online) {
       interrupt();
       warn(d.name + ' 已离线');
-    } else if (old.find((o) => o.id === selected)?.generation !== d.generation) {
+    } else if (d.online && previous?.generation !== d.generation) {
       interrupt();
       action(() => switchTo(selected, true))();
     }
@@ -157,6 +159,7 @@ const devices = (() => {
     return b;
   }
   function menuFor(anchor, manage = false) {
+    if (ios) return drawer();
     const popup = !mobile && !compact.matches && !manage;
     const label = manage ? '管理设备' : '切换设备';
     const box = sheet(label, popup && anchor);
@@ -190,11 +193,150 @@ const devices = (() => {
       }
       if (!manage)
         box.append(link(popup ? '管理设备…' : '管理设备', 'settings', () => menuFor(null, true)));
-      if (ios ? manage : !manage && document.body.classList.contains('mac'))
+      if (!manage && document.body.classList.contains('mac'))
         box.append(link('共享配置', 'cloud', shared));
       if (popup) placeMenu(anchor);
     };
     chooser();
+  }
+
+  function drawer() {
+    const box = sheet('切换设备');
+    const list = node('div', null, 'device-list');
+    const add = link('添加设备', 'plus', () => {
+      sheet('添加设备').append(
+        link('扫码配对', 'scan', scan),
+        link('输入配对码', 'keypad', enter),
+        link('显示本机配对码', 'scan', pair),
+        node('hr'),
+        link('共享配置', 'cloud', shared),
+      );
+    });
+    box.append(list, add);
+    let drag, frame, hold;
+    let order = JSON.parse(localStorage.getItem('device-order') || '[]');
+    const ids = () => Array.from(list.children, (row) => row.dataset.id);
+    function move(from, to) {
+      if (from === to) return;
+      order = ids();
+      order.splice(to, 0, ...order.splice(from, 1));
+      localStorage.setItem('device-order', JSON.stringify(order));
+    }
+    chooser = () => {
+      if (drag || hold) return;
+      const all = new Map([local, ...peers].map((d) => [d.id, d]));
+      const rows = node('div');
+      for (const id of new Set([...order, ...all.keys()])) {
+        const d = all.get(id);
+        if (!d) continue;
+        const row = node('div', null, 'device-item');
+        row.dataset.id = id;
+        const b = button('', () => switchTo(id));
+        b.className = 'device-row';
+        b.setAttribute('aria-label', d.name + '，' + status(d));
+        b.setAttribute('aria-pressed', id === selected);
+        b.setAttribute('aria-disabled', !d.online);
+        const badge = node('i', null, 'device-status');
+        badge.append(icon(symbol(d)));
+        if (d.online) badge.classList.add('online');
+        else if (d.connecting) badge.append(icon('spinner'));
+        b.append(badge, node('span', d.name));
+        if (id === selected) b.append(icon('check'));
+        if (id) {
+          b.setAttribute('aria-haspopup', 'dialog');
+          b.oncontextmenu = (e) => {
+            e.preventDefault();
+            if (b.isConnected && !drag && find(id)) remove(find(id));
+          };
+        }
+        row.append(b);
+        if (all.size > 1) {
+          const grip = iconButton('grip', '移动 ' + d.name, () => {});
+          grip.onkeydown = (e) => {
+            if (!['ArrowUp', 'ArrowDown'].includes(e.key)) return;
+            e.preventDefault();
+            const i = ids().indexOf(id);
+            const j = i + (e.key === 'ArrowUp' ? -1 : 1);
+            if (!list.children[j]) return;
+            move(i, j);
+            chooser();
+            list.children[j].lastChild.focus();
+          };
+          row.append(grip);
+        }
+        rows.append(row);
+      }
+      reconcile(list, rows);
+    };
+    chooser();
+
+    // Only the handle captures vertical movement. The name stays scrollable.
+    function slide(scrollEdges = true) {
+      const { row, start, y, from, scroll } = drag;
+      const rect = list.getBoundingClientRect();
+      const before = list.scrollTop;
+      if (scrollEdges && y < rect.top + 22) list.scrollTop -= 6;
+      else if (scrollEdges && y > rect.bottom - 22) list.scrollTop += 6;
+      const h = row.offsetHeight;
+      const dy = y - start + list.scrollTop - scroll;
+      const to = Math.max(0, Math.min(list.childElementCount - 1, from + Math.round(dy / h)));
+      drag.to = to;
+      Array.from(list.children).forEach((item, i) => {
+        const shift = i > from && i <= to ? -h : i < from && i >= to ? h : 0;
+        item.style.transform = 'translateY(' + (item === row ? dy : shift) + 'px)';
+      });
+      if (before !== list.scrollTop) frame = requestAnimationFrame(() => slide());
+    }
+    function stop(e) {
+      if (e && !e.isPrimary) return;
+      if (hold) {
+        clearTimeout(hold.timer);
+        hold = null;
+        if (e && list.isConnected) chooser();
+      }
+      if (!drag) return;
+      cancelAnimationFrame(frame);
+      if (e?.type === 'pointerup') {
+        drag.y = e.clientY;
+        slide(false);
+      }
+      const { from, to, row } = drag;
+      drag = null;
+      row.classList.remove('moving');
+      for (const item of list.children) item.style.transform = '';
+      if (e?.type === 'pointerup') move(from, to);
+      if (e && list.isConnected) chooser();
+    }
+    list.onpointerdown = (e) => {
+      const row = e.target.closest('.device-item');
+      if (!row || !e.isPrimary || e.button !== 0 || drag) return;
+      const button = row.firstChild;
+      if (e.target.closest('.icon')) {
+        e.preventDefault();
+        list.setPointerCapture(e.pointerId);
+        const from = ids().indexOf(row.dataset.id);
+        drag = { row, from, to: from, start: e.clientY, y: e.clientY, scroll: list.scrollTop };
+        row.classList.add('moving');
+      } else if (button.oncontextmenu && e.pointerType === 'touch') {
+        hold = {
+          x: e.clientX, y: e.clientY,
+          timer: setTimeout(() => button.dispatchEvent(new Event('contextmenu')), 480),
+        };
+      }
+    };
+    list.onpointermove = (e) => {
+      if (!e.isPrimary) return;
+      if (drag) {
+        drag.y = e.clientY;
+        cancelAnimationFrame(frame);
+        slide();
+      } else if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 10) stop(e);
+    };
+    list.onpointerup = list.onpointercancel = list.onlostpointercapture = stop;
+    list.addEventListener('touchend', (e) => {
+      if (!list.isConnected && e.cancelable) e.preventDefault();
+    }, { passive: false });
+    cleanup = stop;
   }
   function shared() {
     const box = sheet('共享配置');
@@ -259,21 +401,22 @@ const devices = (() => {
   }
 
   function remove(d) {
-    const box = sheet('移除 ' + d.name + '？');
-    box.append(
-      node(
-        'p',
-        d.ssh ? '移除登录信息和已保存的主机指纹。' : '连接会立即断开。再次连接需要重新配对。',
-      ),
-    );
-    const b = button('移除设备', async () => {
+    const box = sheet(ios ? d.name : '移除 ' + d.name + '？');
+    if (!ios)
+      box.append(node('p', d.ssh ? '移除登录信息和已保存的主机指纹。' : '连接会立即断开。再次连接需要重新配对。'));
+    const b = button(ios ? '删除设备' : '移除设备', async () => {
       if (selected === d.id) await switchTo('');
       await rpc('device/remove', { device: d.id });
       saved.delete(d.id);
       localStorage.removeItem('recent-dirs/' + d.id);
+      if (ios) {
+        const order = JSON.parse(localStorage.getItem('device-order') || '[]');
+        localStorage.setItem('device-order', JSON.stringify(order.filter((id) => id !== d.id)));
+      }
       menuFor(null, true);
     });
     b.className = 'device-remove';
+    if (ios) b.prepend(icon('trash'));
     box.append(
       b,
       button('取消', () => menuFor(null, true)),
@@ -609,6 +752,7 @@ const devices = (() => {
   }
   async function setup() {
     Object.assign(paths, {
+      grip: 'M4 7H20M4 12H20M4 17H20',
       cloud: 'M7 18H18A4 4 0 0 0 18 10A6 6 0 0 0 6 10A4 4 0 0 0 7 18Z',
       laptop: 'M5 5H19V16H5ZM2 19H22',
       phone: 'M7 2H17Q19 2 19 4V20Q19 22 17 22H7Q5 22 5 20V4Q5 2 7 2ZM11 19H13',
