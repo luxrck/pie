@@ -5,10 +5,7 @@
 > （另一半是 `docs/wasm-extension.md`）。
 > 相关：`docs/internals.md`（代码约定）、`docs/extension.md`（事件 / `S` 代理，仍有效）、`MEMORY.md`。
 >
-> wasm 执行器（`wasmtime` + WIT）是**第二个执行器，共用本文第 2、7、8 节**；它的 manifest 来自
-> 组件自己的 `export manifest: func() -> string`（形状与 `--schema` 的单条**同一份**，信封是列表——
-> 一个组件可以贡献多个工具），实例生命周期与扩展面见 **`docs/wasm-extension.md`**（`Ctx` / Registry /
-> WIT v1 / 取消 / UI 推拉）。
+> WASM 组件使用 [WIT v3](wasm-extension.md) 的异步操作和监听器接口，按注册表声明出口。本文描述外部可执行工具。
 
 ---
 
@@ -25,8 +22,7 @@
 `.sh` 插件、`.py` 插件、`dylib`、JSON-lines 长活宿主都不在这条路上。
 
 **放哪儿**：`<数据根>/extensions/`，**与 wasm 扩展混装**。一个目录、按 artifact 自己声明的
-能力分派（`crates/core/src/extensions.rs`）：`.wasm` 看导出的 facet（`manifest` = 工具 → 一个组件可以报**多个** /
-`pie:ext/events` = 扩展），native 可执行文件（`--schema`）就是一个 bin 工具。不按目录分 ——
+能力分派（`crates/core/src/extensions.rs`）：`.wasm` 从 manifest 同时加载操作和事件，native 可执行文件（`--schema`）就是一个 bin 工具。不按目录分 ——
 放错目录的失败最难查，而 artifact 明明能自报。
 
 | 文件 | 判定 |
@@ -324,7 +320,7 @@ L1 直接收（schema 自己在 `--schema` 里声明，值就在 `args` 里）�
   例如在 `[tools.defaults.bash]` 设置 `_shells = ["git-bash", "pwsh"]`。
   Linux、macOS 和 WSL 内部的 `bash` 直接使用当地的 Bash。
 
-**② 站点配置（进调用载荷的 `config`）** —— 只服务 L1（bin / wasm）工具：
+**② 站点配置（进调用载荷的 `config`）** —— 只服务 bin 工具：
 
 `[tools.defaults.<name>]` 整张表原样进 `config`，工具自己读（`hdc` / 设备号 / 路径…）。宿主**自己只消费一个键**：
 `timeout_seconds`（而且只用来算超时，不从 `config` 里删——工具读到它也没关系）。
@@ -382,7 +378,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 3. **同一份元数据渲染两遍**：工具渲染一次 → 宿主解析成 `Header` → 宿主再渲染一次。
 
 所以 v2 起：**工具只交数据，渲染只有宿主一份**。入参是 JSON、出参也是 JSON，一个工具只需要一套
-序列化代码；bin 与 wasm 两个执行器共用这同一份形状（`tools::Reply`）。
+序列化代码；bin 执行器接收 `tools::Reply`，WASM 通过 WIT 接收结构化结果。
 
 ### 8.4 边界决定
 

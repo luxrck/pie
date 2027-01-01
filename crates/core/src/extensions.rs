@@ -1,34 +1,11 @@
-//! `<数据根>/extensions/` 的**加载入口**：一个目录，按 artifact 自己声明的能力分派。
-//!
-//! 为什么不按目录分（`tools/` vs `extensions/`）：能被加载成什么，artifact 自己就说得很清楚 ——
-//! `.wasm` 导出 `manifest` 就是工具（名字/描述/参数都由它自己报，见 `wit/v1/pie.wit`）、导出
-//! `pie:ext/events` 就是扩展（`wasm::facets`），native bin 靠 `--help` / `--schema` 自报 manifest
-//! （`docs/tool-contract.md §2`）。按目录分派唯一的好处是扫描时省一次判断，代价是「用户放错目录
-//! → 静默不生效」—— 而 artifact 明明能自己说明。
-//!
-//! 一个 wasm 组件可以贡献**多个工具**（`manifest` 里 `tools` 几条就注册几个），所以
-//! [`install_tools`] 是按「每个组件 → 若干工具」循环的。
-//!
-//! 术语（`docs/wasm-extension.md §0`）：**扩展**（extension）= 加载单元；它通过 facet 贡献
-//! **工具**（tool）/ **事件钩子**（events）/ **UI**（ui）。所以「工具」不是目录里的一等公民，
-//! 而是扩展的一种能力。
-//!
-//! 判据顺序（**后缀优先，别让执行位抢**）：
-//!
-//! | 文件 | 判定 |
-//! | --- | --- |
-//! | `*.wasm` | 组件（哪怕它同时有执行位）：导出 `manifest` → 工具，导出 `pie:ext/events` → 扩展 |
-//! | 其它 + 执行位 | **bin 工具**（L1：`<exec> --schema` 自报 manifest，`docs/tool-contract.md`） |
-//! | 其它 | 忽略（目录里放 README / 配置文件是正常的） |
-
+//! 一个目录混装 bin 工具和 WIT 组件。组件只加载一次，操作和监听器一起合并。
 use std::path::{Path, PathBuf};
 
 use crate::sync::LockExt;
 
 /// 同一条告警只打一次（进程级）。
 ///
-/// 为什么需要：`scan` 有**两个**调用者 —— `main` 装工具、每个 `Session` 装扩展钩子。同一条
-/// 「这个可执行文件还没接」不该每开一个会话刷一遍。
+/// 配置重载、/ext 和启动扫描可能遇到同一条错误。
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 fn warn_once(path: &Path, msg: String) {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
@@ -44,9 +21,11 @@ fn warn_once(path: &Path, msg: String) {
 #[derive(Debug, Clone)]
 pub struct Artefact {
     pub path: PathBuf,
-    /// 导出了 `manifest`（world `tool`；一个组件可以报出多个工具）
+    #[cfg(feature = "wasm")]
+    registry: Option<crate::Registry>,
+    /// 有操作声明
     pub tool: bool,
-    /// 导出了 `pie:ext/events`（world `extension`）
+    /// 有事件监听器
     pub events: bool,
     /// 是 native 可执行文件（bin 工具，`docs/tool-contract.md`）
     pub bin: bool,
@@ -99,25 +78,21 @@ pub fn scan(dir: &Path) -> Vec<Artefact> {
                     tool: true,
                     events: false,
                     bin: true,
+                    #[cfg(feature = "wasm")]
+                    registry: None,
                 });
             }
             continue;
         }
         #[cfg(feature = "wasm")]
-        match crate::wasm::facets(&path) {
-            Ok(f) if f.any() => out.push(Artefact {
+        match crate::wasm::load(&path) {
+            Ok(r) => out.push(Artefact {
                 path,
-                tool: f.tool,
-                events: f.events,
+                tool: !r.operations.is_empty(),
+                events: !r.listeners.is_empty() || !r.hotkeys.is_empty(),
                 bin: false,
+                registry: Some(r),
             }),
-            Ok(_) => warn_once(
-                &path,
-                format!(
-                    "[扩展] {} 既没导出 `run`（工具）也没导出 `pie:ext/events`（扩展）—— 已跳过",
-                    path.display()
-                ),
-            ),
             Err(e) => warn_once(&path, format!("[扩展] {} 被跳过：{e}", path.display())),
         }
         #[cfg(not(feature = "wasm"))]
@@ -175,9 +150,6 @@ pub fn install_tools(
 
 fn install_tools_from(mut registry: crate::tools::Registry, dir: &Path) -> crate::tools::Registry {
     for artefact in scan(dir) {
-        if !artefact.tool {
-            continue;
-        }
         if artefact.bin {
             // `install` 吃掉一个 `Registry`、成功才还回来（失败 = 撞名，那个注册表就没了）。
             // 克隆一次的代价只在启动时、每个动态工具一次 —— 换来「撞名只跳过这一个」。
@@ -193,14 +165,13 @@ fn install_tools_from(mut registry: crate::tools::Registry, dir: &Path) -> crate
             continue;
         }
         #[cfg(feature = "wasm")]
+        if let Some(r) = artefact.registry
+            && let Err(e) = registry.merge(r)
         {
-            match crate::wasm::install(&artefact.path, registry.clone()) {
-                Ok(next) => registry = next,
-                Err(e) => warn_once(
-                    &artefact.path,
-                    format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
-                ),
-            }
+            warn_once(
+                &artefact.path,
+                format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
+            );
         }
     }
     registry
@@ -225,14 +196,14 @@ mod tests {
 
     /// 一个目录里**混装**时各归各位：`.wasm` 按导出的 facet 分类，可执行文件不算 wasm。
     ///
-    /// 用一个真 guest（`PIE_WASM_GUEST` / `PIE_WASM_EXT`）：没设就跳过，与冒烟测试同一风格。
     #[test]
     #[cfg(feature = "wasm")]
     fn a_mixed_directory_sorts_itself_out() {
-        let Ok(tool_guest) = std::env::var("PIE_WASM_GUEST") else {
-            eprintln!("跳过：没设 PIE_WASM_GUEST");
+        let tool_guest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/wasm-safe-bash/target/wasm32-wasip3/debug/wasm_safe_bash.wasm");
+        if !tool_guest.exists() {
             return;
-        };
+        }
         let dir = std::env::temp_dir().join(format!("pie-ext-mixed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -252,22 +223,22 @@ mod tests {
         // 两个可加载单元：`a.wasm`（tool facet）+ `b`（bin 工具）；README 不算。
         assert_eq!(found.len(), 2, "该认出 wasm 与可执行文件各一个：{found:?}");
         let wasm = found.iter().find(|a| !a.bin).expect("wasm 那个");
-        assert!(wasm.tool && !wasm.events, "tool world 只导出 run");
+        assert!(wasm.tool && !wasm.events, "safe 仅注册工具");
         assert_eq!(wasm.kind(), "tool");
         let bin = found.iter().find(|a| a.bin).expect("bin 那个");
         assert!(bin.tool && !bin.events);
         assert_eq!(bin.kind(), "bin");
 
         // 导出 events 的那个（有就给）
-        if let Ok(ext) = std::env::var("PIE_WASM_EXT") {
-            std::fs::copy(&ext, dir.join("c.wasm")).unwrap();
+        let ext = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/wasm-memory/target/wasm32-wasip3/debug/wasm_memory.wasm");
+        if ext.exists() {
+            std::fs::copy(ext, dir.join("c.wasm")).unwrap();
             let found = scan(&dir);
-            let ext = found
-                .iter()
-                .find(|a| a.name() == "c.wasm")
-                .expect("扩展该被认出");
-            assert!(ext.events && !ext.tool, "extension world 只导出 events");
-            assert_eq!(ext.kind(), "events");
+            assert_eq!(
+                found.iter().find(|a| a.name() == "c.wasm").unwrap().kind(),
+                "tool+events"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -276,10 +247,11 @@ mod tests {
     #[test]
     #[cfg(feature = "wasm")]
     fn install_registers_the_tools_a_component_declares() {
-        let Ok(tool_guest) = std::env::var("PIE_WASM_GUEST") else {
-            eprintln!("跳过：没设 PIE_WASM_GUEST");
+        let tool_guest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/wasm-memory/target/wasm32-wasip3/debug/wasm_memory.wasm");
+        if !tool_guest.exists() {
             return;
-        };
+        }
         let dir = std::env::temp_dir().join(format!("pie-ext-install-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -287,11 +259,7 @@ mod tests {
         std::fs::copy(&tool_guest, &wasm).unwrap();
 
         // 期望值来自组件自己的 `manifest`（拷成 `a.wasm` 也不影响名字）。
-        let expected: Vec<String> = crate::wasm::WasmTool::load_all(&wasm)
-            .expect("读 manifest 失败")
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect();
+        let expected = crate::wasm::load(&wasm).unwrap().names();
         assert!(
             !expected.is_empty(),
             "冒烟 guest 的 manifest 里该至少报一条工具"

@@ -184,17 +184,6 @@ impl Future for Receipt {
         }
     }
 }
-impl From<String> for OpError {
-    fn from(reason: String) -> Self {
-        Self(reason)
-    }
-}
-impl From<&str> for OpError {
-    fn from(reason: &str) -> Self {
-        Self(reason.into())
-    }
-}
-
 impl Ctx {
     /// External clients can wake an idle owner. In-turn snapshots never wait for a Pie lock.
     pub async fn client(pie: &std::sync::Arc<tokio::sync::Mutex<crate::Pie>>) -> Self {

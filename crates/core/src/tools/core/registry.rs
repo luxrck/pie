@@ -16,13 +16,7 @@ use super::writ::writ;
 use crate::event::Topic;
 use crate::tools::spec::toml_to_json;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Export {
-    Default,
-    Alias(String),
-}
-
-pub type Exports = std::collections::BTreeMap<String, Export>;
+pub use crate::declaration::{Export, Exports};
 
 #[derive(Clone, Debug)]
 pub struct Registration {
@@ -55,6 +49,8 @@ pub struct Registry {
     owners: HashMap<String, String>,
     namespace: Option<String>,
     pub(crate) selected: bool,
+    #[cfg(feature = "wasm")]
+    pub(crate) hotkeys: Vec<(String, crate::wasm::Guest, usize)>,
     pub(crate) listeners: Vec<crate::event::ListenerDef>,
 }
 
@@ -201,6 +197,8 @@ impl Registry {
         for op in other.operations {
             next.insert(op)?;
         }
+        #[cfg(feature = "wasm")]
+        next.hotkeys.extend(other.hotkeys);
         next.listeners.extend(other.listeners);
         next.notes.tools.extend(other.notes.tools);
         next.notes.groups.extend(other.notes.groups);

@@ -304,12 +304,8 @@ pub struct App {
     outbox: std::collections::BTreeMap<String, Vec<String>>,
     /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，
     /// 住在 [`Self::popovers`] 的 `Ask` 层里（队首在显示）。
-    /// 本会话的 wasm 扩展实例 —— 只用它的 **按键拦截**（`events.on-key`）。
-    ///
-    /// 从 `State` 那个槽里取（打开会话时已经装好），所以**不需要
-    /// 会话锁**：回合跑着的时候按键也能进 guest。
     #[cfg(feature = "wasm")]
-    wasm_ext: Option<std::sync::Arc<pie_core::frontend::WasmExtensions>>,
+    key_bus: pie_core::event::EventBus,
     palette_index: usize,
     /// 面板被 `Esc` 临时收起（输入一变自动恢复）
     palette_hidden: bool,
@@ -368,13 +364,8 @@ impl App {
         max_steps: Option<usize>,
         stream: Option<bool>,
     ) -> (Self, UnboundedReceiver<UiEvent>) {
-        // 扩展的按键拦截要在**输入路径**上用它，所以先抓住实例句柄（它住 `State` 的槽里，
-        // 不需要会话锁）。
         #[cfg(feature = "wasm")]
-        let wasm_ext: Option<std::sync::Arc<pie_core::frontend::WasmExtensions>> = agent
-            .state
-            .get_or_init(pie_core::frontend::WasmExtensions::default)
-            .into();
+        let key_bus = agent.bus.clone();
         let (tx, rx) = unbounded_channel();
         // 把会话事件接进 UI 主循环：监听者只往 channel 一丢（不阻塞回合）。
         // 订阅凭据挂在 `App` 上 —— 它一 drop 就退订，所以和 App 同寿。
@@ -500,7 +491,7 @@ impl App {
             tabs: Tabs::new(),
             outbox: std::collections::BTreeMap::new(),
             #[cfg(feature = "wasm")]
-            wasm_ext: wasm_ext.clone(),
+            key_bus,
             palette_index: 0,
             palette_hidden: false,
             last_input: String::new(),
@@ -2814,10 +2805,7 @@ impl App {
         let Some(input) = hotkey_input(key) else {
             return false;
         };
-        match &self.wasm_ext {
-            Some(ext) => ext.on_key(&input),
-            None => false,
-        }
+        self.key_bus.on_key(&input)
     }
 
     #[cfg(not(feature = "wasm"))]

@@ -1,33 +1,44 @@
-//! A per-session counter shared by an operation and a listener.
-wit_bindgen::generate!({path: "../../wit/v2", world: "extension"});
-use pie::operations::host;
-use serde_json::{Value, json};
-use std::cell::Cell;
+//! A per-session counter shared by a listener and an operation.
+use pie::{Ctx, OpResult, Registry};
+use serde_json::json;
 
-thread_local! { static INPUTS:Cell<u32> = const { Cell::new(0) }; }
-struct Memory;
-impl Guest for Memory {
-    fn manifest() -> String {
-        json!({"contract":2,"name":"memory","events":["input/submitted"],"operations":[
-            {"name":"stats","description":"Count prompts","parameters":{"type":"object"},"exports":{"command":"/stats","tool":true,"mcp":true}},
-            {"name":"probe","description":"Exercise host imports","parameters":{"type":"object"}}
-        ]}).to_string()
-    }
-    fn invoke(input: String) -> Result<String, String> {
-        let input: Value = serde_json::from_str(&input).map_err(|e| e.to_string())?;
-        if input["event"] == "input/submitted" {
-            INPUTS.set(INPUTS.get() + 1);
-            host::emit("memory/updated", "{}")?;
-            return Ok("null".into());
-        }
-        match input["method"].as_str() {
-            Some("memory/stats") => Ok(json!({"inputs":INPUTS.get()}).to_string()),
-            Some("memory/probe") => {
-                let method = input["params"]["method"].as_str().ok_or("missing method")?;
-                host::submit(method, "{}")
-            }
-            _ => Err("unknown operation".into()),
-        }
-    }
+/// Count prompts in this session.
+#[pie::op(command = "/stats", tool, mcp)]
+fn stats(ctx: Ctx) -> OpResult {
+    Ok(json!({"inputs":ctx.state.get("inputs").unwrap_or(json!(0))}).into())
 }
-export!(Memory);
+
+/// Exercise the async host interface without exporting a model tool.
+#[pie::op]
+async fn probe(ctx: Ctx, method: String) -> OpResult {
+    let output = ctx.submit(&method, json!({}))?.await?;
+    Ok(json!(output).into())
+}
+
+/// A private asynchronous operation that waits for the session's cancellation signal.
+#[pie::op]
+async fn wait(ctx: Ctx) -> OpResult {
+    ctx.cancelled().await;
+    Ok(json!({"cancelled":ctx.is_cancelled(),"owner":ctx.owner(),"name":ctx.call.name}).into())
+}
+
+#[pie::export]
+fn extension() -> Result<Registry, String> {
+    let mut r = Registry::new("memory");
+    r.register(stats)?;
+    r.register(probe)?;
+    r.register(wait)?;
+    r.on("input/submitted", |_, ctx| {
+        Box::pin(async move {
+            let n = ctx
+                .state
+                .get("inputs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_default()
+                + 1;
+            ctx.state.insert("inputs", json!(n));
+            ctx.emit("memory/updated", json!({"inputs":n}))
+        })
+    })?;
+    Ok(r)
+}

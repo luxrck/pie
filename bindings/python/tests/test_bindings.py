@@ -1084,7 +1084,7 @@ def test_tool_schema_shape_is_stable():
 
     assert list(pie.op(tool=True)(hidden).parameters["properties"]) == ["x"]
 
-    # `@tool` **裸用**（不带括号）= 直接当装饰器用：以前会把函数当 `name` → 返回 `decorate`
+    # `@pie.op` **裸用**（不带括号）= 直接当装饰器用：以前会把函数当 `name` → 返回 `decorate`
     # 而不是 `OpDef` → 调用方（pyplugin 宿主 / 绑定）只挑 `OpDef` 实例，工具**静默消失**
     def bare(q: str) -> str:
         """裸用的工具"""
@@ -1485,7 +1485,7 @@ def test_session_proxy_stays_out_of_the_schema():
 
 
 def test_session_proxy_must_be_the_first_parameter():
-    """宿主按位置递代理 → `S` 必须在第一位；写错在 `@tool` 那一步（import 期）就报。"""
+    """宿主按位置递代理 → `S` 必须在第一位；写错在 `@pie.op` 那一步（import 期）就报。"""
     with pytest.raises(TypeError) as err:
 
         @pie.op(tool=True, description="位置错了")

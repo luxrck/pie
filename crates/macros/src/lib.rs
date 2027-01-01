@@ -79,7 +79,12 @@ pub fn op(attr: TokenStream, item: TokenStream) -> TokenStream {
             args.push(quote!(ctx));
         } else {
             let field = &p.ident;
-            let attrs = std::mem::take(&mut arg.attrs);
+            let mut attrs = std::mem::take(&mut arg.attrs);
+            if field.to_string().starts_with('_')
+                && !attrs.iter().any(|a| a.path().is_ident("schemars"))
+            {
+                attrs.push(syn::parse_quote!(#[schemars(skip)]));
+            }
             fields.push(quote!(#(#attrs)* pub #field: #ty));
             args.push(quote!(self.#field));
         }
@@ -116,6 +121,31 @@ pub fn op(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
             }
         }
+    }
+    .into()
+}
+
+/// Export one explicit registry factory as a WASI component.
+#[proc_macro_attribute]
+pub fn export(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let f = parse_macro_input!(item as ItemFn);
+    if !attr.is_empty() || !f.sig.inputs.is_empty() || f.sig.asyncness.is_some() {
+        return Error::new_spanned(f.sig, "expected fn extension() -> Result<Registry, String>")
+            .into_compile_error()
+            .into();
+    }
+    let id = &f.sig.ident;
+    let core = core_path();
+    quote! {
+        #f
+        struct PieExtension;
+        impl #core::bindings::Guest for PieExtension {
+            fn manifest()->Result<String,String>{ #core::install(#id) }
+            async fn invoke(input:String)->Result<String,String>{
+                #core::invoke(#id,input).await
+            }
+        }
+        #core::bindings::export!(PieExtension with_types_in #core::bindings);
     }
     .into()
 }

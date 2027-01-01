@@ -428,7 +428,7 @@ impl Storage {
 
     /// **扩展目录**：`<root>/extensions/`（`docs/wasm-extension.md` / `docs/tool-contract.md`）。
     ///
-    /// **混装**：bin 工具（可执行文件）、wasm 工具（导出 `run`）、wasm 扩展（导出 `pie:ext/events`）
+    /// **混装**：bin 工具（可执行文件）、WASM 扩展（操作、事件监听器）
     /// 都放这里 —— 按 artifact 自己声明的能力分派（`crate::extensions::scan`），不按目录分。
     pub fn extensions(&self) -> PathBuf {
         self.root.join("extensions")

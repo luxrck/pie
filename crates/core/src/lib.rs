@@ -25,82 +25,134 @@ pub mod __private {
     pub use {schemars, serde};
 }
 
+mod declaration;
+
+#[cfg(target_family = "wasm")]
+mod guest;
+#[cfg(target_family = "wasm")]
+pub use guest::*;
+#[cfg(target_family = "wasm")]
+pub use pie_macros::export;
+
 pub mod ctx;
+#[cfg(not(target_family = "wasm"))]
 pub mod op;
+#[cfg(not(target_family = "wasm"))]
 pub use ctx::Ctx;
+#[cfg(not(target_family = "wasm"))]
 pub use op::{Op, Receipt};
 /// **内部模块**（`pub(crate)`）：平台专场（OHOS 兜底）。
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod arch;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod attach;
 /// **取消信号**（TUI 的 Esc）：绑定按 `pie::cancel::Cancel` 用、CLI 要 `CANCEL_TEXT` → 公开。
+#[cfg(not(target_family = "wasm"))]
 pub mod cancel;
+#[cfg(not(target_family = "wasm"))]
 pub mod cli;
 #[doc(hidden)]
+#[cfg(not(target_family = "wasm"))]
 pub mod commands;
+#[cfg(not(target_family = "wasm"))]
 pub mod config;
+#[cfg(not(target_family = "wasm"))]
 pub mod context;
+#[cfg(not(target_family = "wasm"))]
 pub mod entry;
+#[cfg(not(target_family = "wasm"))]
 pub mod event;
 /// `<数据根>/extensions/` 的加载入口：一个目录，按 artifact 自己声明的 facet 分派。
 ///
 /// **有意公开**：宿主（CLI 只是第一个消费者）要 `pie::extensions::install_tools` 才把
 /// `<数据根>/extensions/` 里的 artifact 装进注册表 —— 这是扩展体系对外的装线口子。
+#[cfg(not(target_family = "wasm"))]
 pub mod extensions;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod inbox;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod judge;
+#[cfg(not(target_family = "wasm"))]
 pub mod ledger;
+#[cfg(not(target_family = "wasm"))]
 pub mod llm;
+#[cfg(not(target_family = "wasm"))]
 pub mod notice;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod pie;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod prompt;
+#[cfg(not(target_family = "wasm"))]
 pub mod repl;
+#[cfg(not(target_family = "wasm"))]
 mod sdk;
+#[cfg(not(target_family = "wasm"))]
 pub mod session;
 /// **内部模块**（`pub(crate)`）：会话级状态（工具的长活对象等）。
+#[cfg(not(target_family = "wasm"))]
 mod state;
+#[cfg(not(target_family = "wasm"))]
 pub use state::{State, StateMap};
 /// 工作区与全局数据目录、内容寻址和文件写入。
+#[cfg(not(target_family = "wasm"))]
 pub mod storage;
+#[cfg(not(target_family = "wasm"))]
 pub use config::Config;
+#[cfg(not(target_family = "wasm"))]
 pub use storage::{Storage, StoreType};
 /// 锁毒化不当失败：`lock_ok()` / `read_ok()` / `write_ok()`。
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod sync;
 /// 终端输出 → 给模型看的纯文本（剥 ANSI / 控制字符；**发请求前**才用，历史存原文）。
+#[cfg(not(target_family = "wasm"))]
 pub mod text;
+#[cfg(not(target_family = "wasm"))]
 pub mod tools;
 /// **内部模块**（`pub(crate)`）：会话目录树（`IDLE_MARKER` 等）；对外经 `tools::task` 再用。
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod tree;
+#[cfg(not(target_family = "wasm"))]
 mod turn;
+#[cfg(not(target_family = "wasm"))]
 pub use pie::{ModelCatalog, Pie, SystemSync};
+#[cfg(not(target_family = "wasm"))]
 pub use session::Session;
+#[cfg(not(target_family = "wasm"))]
 pub use turn::{TurnInput, TurnOutput};
 /// **前端通道**：叙事（进度块 / 流式输出 / 重试）+ 结构化消息（tab / 状态段）+ 对话框。
 /// 出口由 TUI 装，没装就静默丢弃（叙事退化成 stderr，`ask` 则立刻 `Err`）。
 ///
 /// **有意公开**：这是「怎么给 pie 装一个前端」的公开面（TUI 只是其中一个实现），
 /// 库自己一个 UI 依赖都不带。
+#[cfg(not(target_family = "wasm"))]
 pub mod ui;
 /// `.wasm` 扩展执行器（`docs/wasm-extension.md`）。
 ///
 /// 默认**不开**（`Cargo.toml` 的 `wasm` feature）：它把 wasmtime + cranelift 拉进依赖图，
 /// 编译时间与体积都明显上涨。等执行器验完（step 4/5）再翻成默认 feature。
-#[cfg(feature = "wasm")]
+#[cfg(all(feature = "wasm", not(target_family = "wasm")))]
 pub(crate) mod wasm;
 
 // SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Chat` / `pie::Completion` / `pie::Error` …
 // （**扇出/批处理不在核心库**：每个样本拿一个句柄（`fork` / `ephemeral`），并发/续跑/进度
 // 都由调用方用 tokio / asyncio 自己写。）
+#[cfg(not(target_family = "wasm"))]
 pub use attach::{Attach, Host};
+#[cfg(not(target_family = "wasm"))]
 pub use context::Context;
+#[cfg(not(target_family = "wasm"))]
 pub use judge::{
     Criterion, CriterionKind, CriterionResult, Evidence, JudgeOptions, Judgement, Rubric,
 };
+#[cfg(not(target_family = "wasm"))]
 pub use llm::{RequestOptions, ResponseFormat};
+#[cfg(not(target_family = "wasm"))]
 pub use sdk::{
     Brief, Chat, ChatOutcome, Completion, Error, Inherit, IntoTools, Name, Prompt, Round,
 };
 
 #[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod test_trace {
     //! 测试用的**进程级 `tracing` sink**：全量跑时多个用例都要抓事件，而
     //! `set_global_default` 一个进程只能成功一次（第二次静默失败）——谁先跑谁赢、后跑的
@@ -160,13 +212,14 @@ pub(crate) mod test_trace {
 
 // Shared implementation details for the workspace frontends.
 #[doc(hidden)]
+#[cfg(not(target_family = "wasm"))]
 pub mod frontend {
     pub use crate::inbox::{Inbox, Source};
     pub use crate::state::State;
     pub use crate::sync::LockExt;
     pub use crate::tools::header::strip_headers;
     #[cfg(feature = "wasm")]
-    pub use crate::wasm::{KeyInput, WasmExtensions};
+    pub use crate::wasm::KeyInput;
     pub mod tree {
         pub use crate::tree::{Node, Runtime, glob_match, logical_id, resolve, whole};
     }
@@ -174,8 +227,14 @@ pub mod frontend {
 
 #[cfg(test)]
 #[path = "../../../tests/common/env.rs"]
+#[cfg(not(target_family = "wasm"))]
 mod test_env;
 
+#[cfg(not(target_family = "wasm"))]
 pub use tools::{OpDef, OpError, OpResult, Operation, Output, Registry};
 
+#[cfg(not(target_family = "wasm"))]
 pub use tools::{Export, Exports, Handler, Registration};
+
+#[cfg(any(target_family = "wasm", feature = "wasm"))]
+mod component;

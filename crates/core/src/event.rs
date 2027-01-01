@@ -382,6 +382,12 @@ impl EventBus {
         drop(ctx);
     }
 
+    #[cfg(feature = "wasm")]
+    pub fn on_key(&self, input: &crate::wasm::KeyInput) -> bool {
+        let ctx = self.inner.ctx.read_ok().clone();
+        ctx.is_some_and(|ctx| crate::wasm::on_key(&ctx, input))
+    }
+
     pub(crate) fn set_ctx(&self, ctx: Ctx) {
         let old = self.inner.ctx.write_ok().replace(Arc::new(ctx));
         drop(old);

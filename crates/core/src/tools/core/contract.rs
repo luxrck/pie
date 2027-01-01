@@ -47,7 +47,7 @@ pub(crate) const DYNAMIC_LIMITS: Limits = Limits {
 /// 一次工具调用的**缺省超时**（秒）：参数 `timeout_seconds` 没人给（模型没说、配置也没配）、
 /// 工具自己也没自报时用它。
 ///
-/// 四个执行器（`bash` / `exec` / bin / wasm）**共用这一个数**，别再各写一份。
+/// 执行器（`bash` / `exec` / bin）**共用这一个数**，别再各写一份。
 ///
 /// 为什么不再「不限时」：无 tty 的命令 / 解释器一旦卡在人身上（等输入、等密码），整个回合就永远
 /// 挂着，模型既等不到结果、也没机会改写法 —— 把“卡死”变成一条带改法的失败，比硬等有用。
@@ -58,8 +58,7 @@ pub(crate) const DEFAULT_TIMEOUT_SECS: i64 = 120;
 /// 一次工具调用真正生效的超时（`None` = 不限时）。
 ///
 /// 只有两档：`param` = 参数 `timeout_seconds`（模型给的，**或 `[tools.<name>]` 注入的默认值** ——
-/// 两者在注入那一步就合流了）、`manifest` = 工具自报的 `timeout_seconds`（bin 的 `--schema` /
-/// wasm 的 `manifest`）。`0` / 负数在**两档**都是「不限时」；都没有 → [`DEFAULT_TIMEOUT_SECS`]。
+/// 两者在注入那一步就合流了）、`manifest` = 工具自报的 `timeout_seconds`（bin 的 `--schema`）。`0` / 负数在**两档**都是「不限时」；都没有 → [`DEFAULT_TIMEOUT_SECS`]。
 pub(crate) fn effective_timeout(
     param: Option<i64>,
     manifest: Option<u64>,
@@ -73,7 +72,7 @@ pub(crate) fn effective_timeout(
     }
 }
 
-/// 给动态工具（bin / wasm）的**模型可见 schema** 加上宿主的 `timeout_seconds` 参数。
+/// 给 bin 工具的**模型可见 schema** 加上宿主的 `timeout_seconds` 参数。
 ///
 /// 为什么由宿主加：超时是 executor 的事，不是工具的事 —— 工具只想收到自己的 `args`。所以它
 /// 出现在 `parameters` 里（模型可以看到、也可以显式指定），**调用前由宿主从 `args` 里摘掉**
@@ -138,7 +137,7 @@ impl Output {
         let prefix = if ctx.call.name.is_empty() {
             "tool"
         } else {
-            &ctx.call.name
+            &ctx.call.name.replace('/', "_")
         };
         let spill = ctx
             .storage
@@ -389,10 +388,7 @@ impl std::fmt::Display for Output {
 
 // ---------------------------------------------------------------- 动态工具的出参
 
-/// **动态工具（bin / wasm）交回来的出参**（`docs/tool-contract.md §8`）。
-///
-/// 两个执行器共用这一份形状（以前 bin 是 `header!` 帧、wasm 是 JSON —— 工具得复刻宿主的帧
-/// 渲染，正文还可能被误当头区）：
+/// **bin 工具交回来的出参**（`docs/tool-contract.md §8`）。
 ///
 /// ```json
 /// { "body": "正文",                                        // 或 {"content": …, "spill": "/路径"}
@@ -443,7 +439,7 @@ impl Default for Body {
 }
 
 /// 这些头区键是**宿主的**：工具写进 `meta` 也不让（否则与 `to_text` 注入的重复 / 与宿主消费键抢）。
-const RESERVED_META: [&str; 6] = [
+pub(crate) const RESERVED_META: [&str; 6] = [
     "state",
     "attachments",
     "saved",
@@ -455,8 +451,8 @@ const RESERVED_META: [&str; 6] = [
 impl Reply {
     /// 编成 [`Output`]：落盘、头区渲染全走既有那套（`Output::fit` / `header::render`）。
     ///
-    /// `extra` = 进程的 stderr（与 `bash` 同口径：**先拼进正文再算落盘**；wasm 传空串）。
-    /// `status` 由调用方定（bin = exit code、wasm = 成功）。
+    /// `extra` = 进程的 stderr（与 `bash` 同口径：**先拼进正文再算落盘**）。
+    /// `status` 由调用方定（取自进程退出码）。
     pub(crate) fn into_output(self, ctx: &Ctx, status: Status, extra: &str) -> Output {
         let (mut content, spill) = match self.body {
             Body::Text(text) => (text, None),
@@ -509,18 +505,7 @@ impl Reply {
 
 pub type OpResult = Result<Output, OpError>;
 
-/// 工具失败：回给模型看的一句话（不是 panic）。
-#[derive(Debug)]
-pub struct OpError(pub String);
-
-impl std::fmt::Display for OpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for OpError {}
-
+pub use crate::declaration::OpError;
 pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, OpError> {
     Err(OpError(msg.into()))
 }
@@ -532,34 +517,6 @@ pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 
 //
 // ---------------------------------------------------------------- 工具上下文
-
-impl Ctx {
-    /// 嵌套调用受深度和自调用限制。工具错误以文本返回给扩展。
-    #[cfg(any(test, feature = "wasm"))]
-    pub(crate) async fn call(&self, name: &str, args: Value) -> Result<String, String> {
-        let registry = self
-            .tools
-            .as_ref()
-            .ok_or("这次调用没有嵌套工具能力（没有会话注册表）")?;
-        if self.call.depth >= MAX_TOOL_DEPTH {
-            return Err(format!(
-                "嵌套调用太深（{} 层）：`call-tool` 拒绝继续 —— 是不是有工具在递归调自己？",
-                MAX_TOOL_DEPTH
-            ));
-        }
-        if name == self.call.name {
-            return Err(format!(
-                "`{name}` 就是当前工具自己：`call-tool` 不许直接自调用（会无限递归）"
-            ));
-        }
-        let mut child = self.clone().nested();
-        child.call.origin = "extension";
-        Ok(match registry.dispatch(name, &args, child).await {
-            Ok(out) => out.to_text(),
-            Err(e) => format!("[工具错误] {e}"),
-        })
-    }
-}
 
 /// `call-tool` 的最大嵌套深度（含第一层）。
 pub const MAX_TOOL_DEPTH: u8 = 4;
@@ -603,60 +560,7 @@ pub(crate) fn erased<T: Operation>(args: Value, ctx: Ctx) -> BoxFuture<OpResult>
     })
 }
 
-/// schemars 的 schema → 精简后的 schema，返回 `(工具描述, parameters)`。
-///
-/// 要归一化的都是**实测出来的**差异：
-///   - `$schema` / `title` 删掉（描述本来就在根上，待会儿提到 `function.description` 去）；
-///   - `Option<T>` 不要 `["integer","null"]`（schemars 1.x 没那个开关了 → 在 `strip_schema_noise` 里摘）；
-///   - `format: "int64"` 这类装饰字段删掉；
-///   - 嵌套类型必须内联（`inline_subschemas = true`），否则出 `$ref` + `definitions`。
-pub(crate) fn schema_of<T: schemars::JsonSchema>() -> (String, Value) {
-    let mut settings = schemars::generate::SchemaSettings::draft07();
-    settings.meta_schema = None;
-    settings.inline_subschemas = true;
-    let mut schema = schemars::generate::SchemaGenerator::new(settings)
-        .root_schema_for::<T>()
-        .to_value();
-    strip_schema_noise(&mut schema);
-    let description = schema
-        .get("description")
-        .and_then(|d| d.as_str())
-        .unwrap_or_default()
-        .to_string();
-    if let Some(obj) = schema.as_object_mut() {
-        obj.remove("description");
-        obj.remove("title");
-    }
-    (description, schema)
-}
-
-/// 递归剔掉 schemars 挂上去的多余装饰字段：
-///   - `format`（`int64` / `uint` …）；
-///   - `minimum`：无符号整数会被自动加上 `minimum: 0`；而 `read` 的 `offset`
-///     实际从 1 起（0 会被工具回错），写 0 反而误导；
-///   - `type` 里的 `null`：schemars 1.x 把 `Option<T>` 一律写成 `["integer","null"]`
-///     （0.8 有 `option_add_null_type` 开关可以关掉）→ 这里手动删掉，单元素数组再塌回标量。
-///     可选性本来就由 `required` 表达（`Option` 不进 `required`），所以删了不丢信息。
-fn strip_schema_noise(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.remove("format");
-            map.remove("minimum");
-            if let Some(Value::Array(types)) = map.get_mut("type") {
-                types.retain(|t| t.as_str() != Some("null"));
-                if types.len() == 1 {
-                    let only = types[0].clone();
-                    map.insert("type".to_string(), only);
-                } else if types.is_empty() {
-                    map.remove("type");
-                }
-            }
-            map.values_mut().for_each(strip_schema_noise);
-        }
-        Value::Array(items) => items.iter_mut().for_each(strip_schema_noise),
-        _ => {}
-    }
-}
+pub(crate) use crate::declaration::schema_of;
 
 // ---------------------------------------------------------------- 跨工具共用
 //
@@ -946,39 +850,18 @@ mod tests {
         );
     }
 
-    /// `call-tool` 的两条防线：**不许自调用**、**嵌套深度上限**；不存在的工具文本化（不是 `Err`）。
-    #[tokio::test]
-    async fn nested_calls_refuse_self_call_and_deep_nesting() {
-        let ctx = Ctx {
+    #[test]
+    fn nested_submissions_reject_recursion_and_unknown_names() {
+        let mut ctx = Ctx {
             tools: Some(Arc::new(builtin())),
             ..Default::default()
         };
-
-        let mut me = ctx.clone();
-        me.call.name = "read".into();
-        let err = me
-            .call("read", json!({"path": "/x"}))
-            .await
-            .expect_err("自调用要被拒");
-        assert!(err.contains("不许直接自调用"), "{err}");
-
-        let mut deep = ctx.clone();
-        deep.call.name = "other".into();
-        deep.call.depth = MAX_TOOL_DEPTH;
-        let err = deep
-            .call("read", json!({"path": "/x"}))
-            .await
-            .expect_err("到顶了要拒");
-        assert!(err.contains("嵌套调用太深"), "{err}");
-
-        // 不存在的工具：**不是** `Err` —— 对 guest 来说它只是「一段带 [工具错误] 的文本」。
-        let mut shallow = ctx;
-        shallow.call.name = "other".into();
-        let out = shallow
-            .call("no_such_tool", json!({}))
-            .await
-            .expect("不存在的工具也走 Ok");
-        assert!(out.contains("[工具错误]"), "{out}");
+        ctx.stack.push("read".into());
+        assert!(ctx.submit("read", json!({})).is_err());
+        ctx.stack.resize(MAX_TOOL_DEPTH as usize, "x".into());
+        assert!(ctx.submit("bash", json!({})).is_err());
+        ctx.stack.clear();
+        assert!(ctx.submit("unknown", json!({})).is_err());
     }
 
     fn builtin() -> Registry {
@@ -2429,7 +2312,7 @@ mod tests {
             effective_timeout(None, None),
             d(DEFAULT_TIMEOUT_SECS as u64)
         );
-        // 参数优先于工具自报的 `timeout_seconds`（bin / wasm）
+        // 参数优先于工具自报的 `timeout_seconds`
         assert_eq!(effective_timeout(Some(5), Some(7)), d(5));
         // 只有工具自报的
         assert_eq!(effective_timeout(None, Some(7)), d(7));

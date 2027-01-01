@@ -51,7 +51,7 @@ let _status = pie.on("turn/completed", |_, ctx| {
 
 ### 异步扩展
 
-`Registry::new("memory")` 创建具名注册表。`register::<Search>("search", exports)` 从结构体推导参数。`exports` 为出口名到 `Export::Default` 或 `Export::Alias(String)` 的映射，整组校验通过后生效。宿主用 `registry.merge(memory)?` 合并定义、监听器与提示。Python 见[绑定示例](python-bindings.md#具名扩展)，WASM 见[组件契约](wasm-extension.md)。
+`Registry::new("memory")` 创建具名注册表。`typed::<Search>("search", exports)` 从结构体推导参数。`exports` 为出口名到 `Export::Default` 或 `Export::Alias(String)` 的映射，整组校验通过后生效。宿主用 `registry.merge(memory)?` 合并定义、监听器与提示。Python 见[绑定示例](python-bindings.md#具名扩展)，WASM 见[组件契约](wasm-extension.md)。
 
 | 规范名 | 默认工具名 | 默认命令 | MCP 候选名 |
 | --- | --- | --- | --- |
@@ -109,7 +109,7 @@ Rust 对应 `event.replace_history = true`。替换范围包括原 system 消息
 ## 操作
 
 [Op](../crates/core/src/op.rs) 描述操作和参数。Rust 使用 `Op { method, params }`，Python 使用 `ctx.submit("model/set", model="…")`，
-WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。Python 工具的第一个位置参数
+WASM 使用异步 `host.submit(method, params_json)`，等待后得到 JSON 编码的执行结果。Python 工具的第一个位置参数
 标注为 `ctx: pie.Ctx` 即可由宿主注入，不会出现在工具 schema 中。
 
 | 时机 | 操作 | 回执 |
@@ -118,7 +118,7 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 | 等待前端回答 | `ui/confirm`、`ui/input`、`ui/select` | 回执返回回答，前端缺失或取消会报错 |
 | 步骤之间或回合收尾 | `model/set`、`thinking/set`、`context/compact`、`context/clear`、`context/inject`、`inbox/send` | `queued`，实际生效看事件或诊断 |
 
-Rust 的 `ctx.submit` 在返回 `Receipt` 前已经提交，丢弃回执不撤销操作。普通扩展操作返回 `pending`，可直接等待。工具和同步等待中的监听器提交会话写操作得到 `queued`，此时等待立即报错，切勿重提。外部调用方可用 `Ctx::client(&pie).await` 获取可唤醒空闲会话的上下文，等待最终结果。已持有可写 Pie 的宿主使用 `pie.apply(op).await`。Python 可用 `await receipt` 或 `receipt.result()`。执行失败、取消和超时时，Python 的 `pie.OpError.output` 与 WASM v2 的 `ok` 都保留原始输出。无法调用时，Python 异常的 `output` 为 `None`，WASM 返回 `err`。详见 [Python 绑定](python-bindings.md) 和 [WASM 扩展](wasm-extension.md)。
+原生 Rust 的 `ctx.submit` 在返回 `Receipt` 前已经提交，丢弃回执不撤销操作。普通扩展操作返回 `pending`，可直接等待。工具和同步等待中的监听器提交会话写操作得到 `queued`，此时等待立即报错，切勿重提。外部调用方可用 `Ctx::client(&pie).await` 获取可唤醒空闲会话的上下文，等待最终结果。已持有可写 Pie 的宿主使用 `pie.apply(op).await`。Python 可用 `await receipt` 或 `receipt.result()`。执行失败、取消和超时时，Python 的 `pie.OpError.output` 与 WASM v3 的 `ok` 都保留原始输出。无法调用时，Python 异常的 `output` 为 `None`，WASM 返回 `err`。详见 [Python 绑定](python-bindings.md) 和 [WASM 扩展](wasm-extension.md)。
 
 队列按会话隔离，独立构造的上下文和已释放会话的上下文无法提交排队操作。宿主一次取走一批，释放队列锁后再执行。`context/inject` 向本会话追加持久化的合成消息，
 `inbox/send` 给会话树中另一个目标递话。Rust 扩展通过 `ctx.state.get(key)` 和 `ctx.state.insert(key, value)` 读写 JSON 状态。Python 使用 `ctx.state[key] = value`。读取列表或对象得到副本，修改后需赋回。状态按扩展隔离，沿用 V4 的 `session/state` 与 `data.hooks`。

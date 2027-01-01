@@ -125,40 +125,6 @@ impl State {
             .expect("会话状态槽的类型不一致")
     }
 
-    #[cfg(feature = "wasm")]
-    pub(crate) fn extension_notes(&self) -> Vec<(String, String)> {
-        let slots = self.slots.lock_ok();
-        let Some(ext) = slots
-            .get(&TypeId::of::<crate::wasm::WasmExtensions>())
-            .and_then(|s| s.get()?.downcast_ref::<crate::wasm::WasmExtensions>())
-        else {
-            return Vec::new();
-        };
-        ext.instances
-            .iter()
-            .filter_map(|e| Some((e.name.clone(), e.system_note.clone()?)))
-            .collect()
-    }
-
-    #[cfg(feature = "wasm")]
-    pub(crate) fn detach_extensions(&self) {
-        // StoreData 持有 Ctx.state，Session 释放时打断这个环，在槽锁外析构。
-        let extensions = self
-            .slots
-            .lock_ok()
-            .remove(&TypeId::of::<crate::wasm::WasmExtensions>());
-        drop(extensions);
-    }
-
-    /// 扩展数据与同名工具分开持久化。
-    pub fn extension(&self, owner: &str) -> Option<Value> {
-        self.get(&format!("extension/{owner}"))
-    }
-
-    pub fn put_extension(&self, owner: &str, value: Value) {
-        self.set(&format!("extension/{owner}"), value);
-    }
-
     pub fn set(&self, key: &str, value: Value) {
         let mut data = self.data.lock_ok();
         if data.values.get(key) != Some(&value) {
@@ -301,8 +267,8 @@ mod tests {
         let state = State::default();
         state.set("x", json!(0));
         state.set("x", json!(1));
-        state.put_extension("x", json!(2));
-        assert_eq!(state.extension("x"), Some(json!(2)));
+        state.set("extension/x", json!(2));
+        assert_eq!(state.get("extension/x"), Some(json!(2)));
         state.set("y", json!(3));
         let owners = HashMap::from([("y".into(), "x".into())]);
         let data = state.take_changes(&owners);

@@ -79,12 +79,6 @@ impl Registry {
             );
             groups.entry(name).or_default().0 = note;
         }
-        #[cfg(feature = "wasm")]
-        let events = state.extension_notes();
-        #[cfg(feature = "wasm")]
-        for (name, note) in &events {
-            groups.entry(name).or_default().0 = Some(note.clone());
-        }
         for alias in self.names() {
             let name = &self.get(&alias).unwrap().name;
             let dst = if let Some((ext, note)) = self.notes.groups.get(name) {

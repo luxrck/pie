@@ -265,8 +265,7 @@ pub enum Msg { Tab, Status, Ask, Notice }               // crates/core/src/ui.rs
 **CLI 那个就是「另一个实现」，它证明了这条接口形状够用**（~60 行闭包，库一行没改）。
 GUI 要做的只是第三个同形状的闭包：`Fn(Msg)` → 序列化 → webview。
 
-⚠ 别混层：guest 扩展看到的那层是 **WIT**（`wit/v1/pie.wit:82-126`，`tab-open/tab-push/status/
-notify/select/confirm/input` 已是同步强类型契约）。GUI 只动 `ui::` 这层，WIT 一个字不改。
+WASM 扩展通过 [WIT v3](../wit/v3/pie.wit) 的 `host.submit` 请求宿主 UI 操作，GUI 实现位于 `ui` 层。
 
 ### 6.1 为什么**不该**改成 `trait Frontend`
 

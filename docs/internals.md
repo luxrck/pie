@@ -39,7 +39,7 @@ pie/
 │   │   ├── task/    #   派生 subagent（独立 `pie` 子进程）并管它（**默认不装**）
 │   │   │            #   pool（句柄/池子）/ spawn / scan（读盘）/ ops（四个动作）/ render / agents
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
-│   ├── wasm.rs       # wasm 扩展执行器（v1：tool facet，JSON 串边界；`wasm` feature，默认不开）
+│   ├── wasm.rs       # WIT v3 异步宿主（`wasm` feature），guest.rs 是 WASI P3 扩展入口
 │   ├── pie.rs        # Pie::turn、模型与工具执行、宿主事件
 │   ├── context.rs    # 当前模型上下文、写时复制快照、语义摘要与归档
 │   ├── turn.rs       # 回合循环、步骤、后续消息、取消与重试
@@ -204,7 +204,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   schemars 另有两个坑：doc 的单换行会被合并成空格（多行描述用 `#[schemars(description=…)]`）、
   嵌套结构体**不能**加 doc。
 - **输出协议**（模型看到的那一侧，**只由宿主生成**）：`header! { … }` 块（可选）+ 空行 + 正文。
-  动态工具（bin / wasm）交回来的是 JSON（`tools::Reply`，`docs/tool-contract.md §8`），
+  bin 工具交回来的是 JSON（`tools::Reply`，`docs/tool-contract.md §8`），
   `header!` 由 `Output::to_text()` 渲染。头区的语法与解析只有一处定义
   `crates/core/src/tools/header.rs`（严格 JSON object、0 键不输出、1 键单行、多键多行；`render` / `split_header_body` /
   `strip_headers`）—— 它是**给模型与程序的元数据**（`lines/total/next` / `replaced` / `wrote` /

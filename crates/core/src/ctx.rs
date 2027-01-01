@@ -1,10 +1,13 @@
 //! 工具和事件处理器共享的会话快照、状态和宿主操作。
+#[cfg(target_family = "wasm")]
+pub use crate::guest::Ctx;
+#[cfg(not(target_family = "wasm"))]
 use crate::{state::StateMap, tools::Registry};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::Arc;
 
+#[cfg(not(target_family = "wasm"))]
 /// 工具和事件处理器共享的执行上下文。会话和配置是快照，状态与取消信号由各调用共享。
 #[derive(Clone, Default)]
 pub struct Ctx {
@@ -25,7 +28,8 @@ pub struct Ctx {
     pub(crate) tools: Option<Arc<Registry>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(target_family = "wasm", derive(serde::Deserialize))]
 pub struct CallInfo {
     /// 注册工具名或扩展名。
     pub name: String,
@@ -34,14 +38,17 @@ pub struct CallInfo {
     /// 嵌套工具调用的深度，顶层为 0。
     pub depth: u8,
     /// model、recovery、sdk 或 extension。直接调用注册表时为空。
+    #[cfg(not(target_family = "wasm"))]
     pub origin: &'static str,
+    #[cfg(target_family = "wasm")]
+    pub origin: String,
 }
 
 /// 会话的**只读投影**（[`Ctx::session`]）。
 ///
 /// 字段名与 `Session` 的公开投影一致 —— 扩展作者看到的应该就是「在 Session 上做事」的形状，
 /// 只是它能跨 wasm 边界（值，不是引用）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionView {
     /// 会话 id = 会话目录名（`config::name_of`）。
     pub id: String,
@@ -70,6 +77,7 @@ impl Default for SessionView {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Ctx {
     /// Host-assigned identity, independent of the public operation alias.
     pub fn owner(&self) -> &str {
@@ -99,7 +107,7 @@ impl Ctx {
     }
 
     /// 为独立构造的上下文指定目录，同时更新会话 ID。
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn in_session(mut self, dir: &Path) -> Self {
         self.session.path = dir.to_path_buf();
         self.session.id = crate::config::name_of(dir);
@@ -129,13 +137,14 @@ impl SessionView {
     ///
     /// 从 [`SessionView::dir`] **派生**（`<会话目录>/session.jsonl`，存在才算）：
     /// 不再单独存一个字段 —— 两份状态只会对不上。还没写过消息 / 没有会话语境 → `None`。
+    #[cfg(not(target_family = "wasm"))]
     pub fn transcript(&self) -> Option<PathBuf> {
         let path = self.dir()?.join(crate::entry::FILE);
         path.exists().then_some(path)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     #[test]

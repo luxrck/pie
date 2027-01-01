@@ -13,6 +13,7 @@ async fn search(
     /// Topic to look up.
     topic: String,
     #[serde(default)] limit: u32,
+    #[serde(default)] _secret: String,
 ) -> OpResult {
     Ok(json!([ctx.owner(), topic, limit]).into())
 }
@@ -38,6 +39,7 @@ async fn function_declarations_use_the_same_registry_as_typed_operations() {
     );
     assert_eq!(schema["required"], json!(["topic"]));
     assert!(schema["properties"].get("ctx").is_none());
+    assert!(schema["properties"].get("_secret").is_none());
     assert!(r.resolve("command", "/lookup").is_some());
     assert!(r.resolve("mcp", "lookup").is_some());
     assert!(r.operation("notes/internal").unwrap().exports.is_empty());

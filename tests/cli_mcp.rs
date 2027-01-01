@@ -230,7 +230,7 @@ def windows():
 #[test]
 fn mcp_combines_extensions() {
     let guest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/wasm-memory/target/wasm32-wasip2/debug/wasm_memory.wasm");
+        .join("examples/wasm-memory/target/wasm32-wasip3/debug/wasm_memory.wasm");
     if !guest.exists() {
         return;
     }

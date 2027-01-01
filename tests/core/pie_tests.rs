@@ -6622,9 +6622,9 @@ async fn operation_listeners_edit_in_order_and_notifications_cannot_spoof_core()
 #[tokio::test]
 async fn wasm_operations_share_one_instance_per_session() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/wasm-memory/target/wasm32-wasip2/debug/wasm_memory.wasm");
+        .join("../../examples/wasm-memory/target/wasm32-wasip3/debug/wasm_memory.wasm");
     if !path.exists() {
-        eprintln!("build examples/wasm-memory for wasm32-wasip2 first");
+        eprintln!("build examples/wasm-memory for wasm32-wasip3 first");
         return;
     }
     let mut r = registry().dynamic(
@@ -6651,7 +6651,7 @@ async fn wasm_operations_share_one_instance_per_session() {
                 })
             }),
         );
-    r = crate::wasm::install(&path, r).unwrap();
+    r.merge(crate::wasm::load(&path).unwrap()).unwrap();
     let mut first = session();
     let mut second = session();
     first.tools(r.clone()).unwrap();
@@ -6688,6 +6688,22 @@ async fn wasm_operations_share_one_instance_per_session() {
             })
         );
     }
+    let signal = first.cancel.clone();
+    let wait = first.apply(crate::Op::parse("memory/wait", json!({})).unwrap());
+    tokio::pin!(wait);
+    tokio::select! {
+        biased;
+        result = &mut wait => panic!("guest should suspend until cancelled: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => signal.cancel(),
+    }
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        answer.content,
+        json!({"cancelled":true,"owner":"memory","name":"memory/wait"})
+    );
 }
 
 #[tokio::test]

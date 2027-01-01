@@ -1,0 +1,23 @@
+package pie:operations@3.0.0;
+
+interface host {
+    /// Host-assigned owner, session and call metadata, serialized as JSON.
+    snapshot: func() -> string;
+    /// JSON values. None means absent, distinct from a stored JSON null.
+    state-get: func(key: string) -> option<string>;
+    state-put: func(key: string, value: option<string>) -> result<option<string>, string>;
+    state-keys: func() -> list<string>;
+    state-clear: func();
+    is-cancelled: func() -> bool;
+    cancelled: async func();
+    emit: func(topic: string, data: string) -> result<_, string>;
+    /// Returns structured output including status. Err means submission failed.
+    submit: async func(method: string, params: string) -> result<string, string>;
+}
+
+world extension {
+    import host;
+    export manifest: func() -> result<string, string>;
+    /// JSON {method,params} or {event,data}. Returns an output or updated event.
+    export invoke: async func(input: string) -> result<string, string>;
+}

@@ -87,8 +87,6 @@ impl Drop for Pie {
         self.closed.cancel();
         crate::inbox::unroute(&self.session.path, &self.inbox, None);
         self.bus.close(config::name_of(&self.session.path));
-        #[cfg(feature = "wasm")]
-        self.state.detach_extensions();
     }
 }
 
@@ -868,84 +866,7 @@ impl Pie {
         if !durable {
             crate::inbox::route(&agent.session.path, agent.inbox.clone());
         }
-        agent.extensions();
         agent
-    }
-
-    /// 每个会话一份扩展实例，订阅随会话释放。
-    fn extensions(&mut self) {
-        #[cfg(feature = "wasm")]
-        {
-            // 目录是**混装**的（工具 / 扩展 / 干脆不是 artifact）：只看导出了 `events` 的
-            // 那几个 —— 导出 `run` 的是工具，归 `main` 装进注册表（`crate::extensions`）。
-            // 分层：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，**同名只看前者**。
-            let mut files: Vec<std::path::PathBuf> = Vec::new();
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for dir in self.storage.extension_dirs() {
-                for a in crate::extensions::scan(&dir)
-                    .into_iter()
-                    .filter(|a| a.events)
-                {
-                    let name = a
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if seen.insert(name) {
-                        files.push(a.path);
-                    }
-                }
-            }
-            if files.is_empty() {
-                return;
-            }
-            let bus = &self.bus;
-            let base = self.ctx();
-            let _ = self.state.get_or_init(|| {
-                let mut instances = Vec::new();
-                let mut subs = Vec::new();
-                for file in &files {
-                    let owner = file
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("extension");
-                    let mut ctx = base.clone();
-                    ctx.call.name = owner.into();
-                    let loaded = match crate::wasm::LoadedExtension::load(file, ctx) {
-                        Ok(loaded) => std::sync::Arc::new(loaded),
-                        Err(e) => {
-                            // 坏了就跳过**这一个**扩展（不拖累会话）
-                            crate::notice::warn(format!("[wasm] 扩展被跳过：{e}"));
-                            continue;
-                        }
-                    };
-                    // **观察 + 改写 + 否决**：名单由 guest 自报（`subscribe()`）—— 只挂它报过的，
-
-                    for kind in loaded.subscribe() {
-                        let for_ev = std::sync::Arc::clone(&loaded);
-                        if Topic::valid(&kind) {
-                            subs.push(
-                                bus.on(&kind, move |event, ctx| {
-                                    let mut data = event.to_value();
-                                    if let Some(reason) =
-                                        for_ev.on_event(event.name(), &mut data, ctx)
-                                    {
-                                        return Err(reason);
-                                    }
-                                    event.apply(data)
-                                })
-                                .expect("已校验事件名"),
-                            );
-                        }
-                    }
-                    instances.push(loaded);
-                }
-                crate::wasm::WasmExtensions { instances, subs }
-            });
-            if !self.state.extension_notes().is_empty() {
-                self.sync(SystemSync::Runtime);
-            }
-        }
     }
 
     // 在工具批次之间取走整批。事件回调可以继续提交下一批，不持有队列锁。

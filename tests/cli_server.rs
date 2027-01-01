@@ -1177,7 +1177,7 @@ fn legacy_history_is_not_listed_or_rewritten() {
 #[test]
 fn wasm_command_exports_only() {
     let guest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/wasm-memory/target/wasm32-wasip2/debug/wasm_memory.wasm");
+        .join("examples/wasm-memory/target/wasm32-wasip3/debug/wasm_memory.wasm");
     if !guest.exists() {
         return;
     }
