@@ -964,6 +964,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     page.setDefaultTimeout(6000);
     page.on('pageerror', (e) => errors.push(e.message));
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pie-web-'));
+    fs.writeFileSync(path.join(root, 'project notes.md'), 'workspace only');
     const pie = spawn(path.resolve(__dirname, '../target/debug/pie'), ['server', '--app'], {
       cwd: root,
       env: {
@@ -1025,16 +1026,33 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(await mac.locator('footer #theme').count(), 1);
   assert.ok(await phone.locator('#toolbar #theme').isHidden());
   assert.equal(await phone.locator('#cwd').isVisible(), false);
-  assert.ok(await mac.isHidden('#browse'));
-  const add = await phone.locator('#add').boundingBox();
-  const browse = await phone.locator('#browse').boundingBox();
-  assert.deepEqual(browse, { ...add, x: add.x + add.width });
-  const choose = async () => {
-    const picker = phone.waitForEvent('filechooser');
-    await phone.tap('#browse');
+  const choose = async (page) => {
+    const picker = page.waitForEvent('filechooser');
+    if (page === phone) await page.tap('#add');
+    else await page.click('#add');
+    assert.equal(await page.locator('dialog[open]').count(), 0);
     return picker;
   };
-  await (await choose()).setFiles([]);
+  for (const page of [mac, phone]) {
+    const local = await choose(page);
+    assert.ok(local.isMultiple());
+    await local.setFiles([]);
+    await page.fill('#input', 'test@notes');
+    assert.ok(await page.isHidden('#completions'));
+    await page.fill('#input', '阅读@notes');
+    const option = page.getByRole('option').filter({ hasText: 'project notes.md' });
+    await option.waitFor();
+    if (page === mac) await page.keyboard.press('Tab');
+    else await option.tap();
+    assert.equal(await page.inputValue('#input'), '阅读');
+    assert.equal(await page.locator('#files .attachment small').innerText(), '工作区引用');
+    await page.fill('#input', '@notes');
+    await option.waitFor();
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('#files .attachment').count(), 1);
+    await page.getByRole('button', { name: '移除 project notes.md' }).click();
+    assert.equal(await page.inputValue('#input'), '');
+  }
   assert.equal(await phone.locator('#files .attachment').count(), 0);
   assert.equal(await phone.evaluate(() => !!current), false);
   // WKWebView may shrink the visual viewport and pan the root independently.
@@ -1211,7 +1229,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(await phone.getAttribute('#sidebar', 'aria-expanded'), 'false');
   await phone.tap('#sidebar');
   await phone.waitForSelector('.session');
-  assert.ok(await phone.isHidden('#cwd'));
+  assert.ok(await phone.isVisible('#cwd'));
   const width = (await phone.locator('aside').boundingBox()).width;
   assert.ok(width > 270 && width < 330);
   const touch = await phone.context().newCDPSession(phone);
@@ -1225,13 +1243,15 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   ]) {
     await touch.send('Input.dispatchTouchEvent', { type, touchPoints: x ? [{ x, y: 360 }] : [] });
   }
-  await phone.waitForSelector('body.fold');
-  const picker = await choose();
+  await phone.waitForFunction(() => ui.panel.allowOpen && !sidebarPanel.opened && document.body.classList.contains('fold'));
+  const picker = await choose(phone);
   assert.ok(picker.isMultiple());
   await picker.setFiles({ name: 'local.txt', mimeType: 'text/plain', buffer: Buffer.from('draft') });
   await phone.getByRole('button', { name: '移除 local.txt' }).tap();
-  await phone.tap('#add');
-  await phone.getByRole('button', { name: /切换工作目录/ }).tap();
+  const add = await phone.locator('#add').boundingBox();
+  const cwd = await phone.locator('#cwd').boundingBox();
+  assert.deepEqual(cwd, { ...add, x: add.x + add.width });
+  await phone.tap('#cwd');
   assert.equal(await phone.inputValue('#panel input[aria-label="工作目录"]'),
     await phone.evaluate(() => (current || defaults).cwd));
   await phone.keyboard.press('Escape');

@@ -26,8 +26,6 @@ const paths = {
   pin: 'M9 3H20L18 6V11L21 15H6L9 11V6ZM13 15V22',
   unpin: 'M2 2L22 22M10 3H19L17 6V11M8 8V11L5 15H15M12 15V22',
   trash: 'M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17',
-  clip: 'M20 11L11 20A6 6 0 0 1 3 12L13 2A4 4 0 0 1 19 8L9 18A2 2 0 0 1 6 15L15 6',
-
   stop: 'M6 5H18Q19 5 19 6V18Q19 19 18 19H6Q5 19 5 18V6Q5 5 6 5',
   close: 'M6 6L18 18M6 18L18 6',
   minimize: 'M2 12H22',
@@ -481,6 +479,7 @@ function receive(msg, source = '') {
       setInfo(s, toolLabel(s));
       break;
     case 'turn/completed':
+      if (current === s) commands.invalidateFiles();
       // Only a successful background turn creates an unread reply. A history
       // refresh or a tool's intermediate message must never recreate the dot.
       s.unread = p.status === 'completed' && s !== current;
@@ -513,6 +512,7 @@ function receive(msg, source = '') {
       s.thinking = p.current;
       break;
     case 'cwd/changed':
+      if (s === current) commands.invalidateFiles();
       s.cwd = p.current;
       break;
     case 'usage/updated':
@@ -923,17 +923,20 @@ function attach(items) {
   if (commands.inAgent()) return warn('请返回主对话添加附件');
   if (current?.sending || current?.pendingInput) return warn('请等当前消息提交完成');
   const files = staged();
+  let accepted = true;
   let size = files.reduce((sum, item) => sum + item.size, 0);
   for (const item of items) {
+    if (item.workspace && files.some(f => f.workspace && f.cwd === item.cwd && f.name === item.name)) continue;
     if (files.length >= 12 || size + item.size > 32 * 1024 * 1024) {
+      accepted = false;
       warn('每条消息最多 12 个附件，合计 32 MiB');
       break;
     }
     if (!item.workspace && !item.size) {
+      accepted = false;
       warn(item.name + ' 是空文件');
       continue;
     }
-    if (item.workspace && files.some((f) => f.workspace && f.name === item.name)) continue;
     files.push({
       ...item,
       url: item.file && imageName.test(item.name) ? URL.createObjectURL(item.file) : null,
@@ -944,11 +947,12 @@ function attach(items) {
   renderFiles();
   controls();
   $('input').focus();
+  return accepted;
 }
 function localFiles(files) {
   attach(Array.from(files, (file) => ({ file, name: file.name, size: file.size })));
 }
-$('browse').onclick = () => $('picker').click();
+$('add').onclick = () => $('picker').click();
 $('picker').onchange = () => {
   if (!$('picker').files.length) return;
   localFiles($('picker').files);
@@ -982,39 +986,6 @@ function sizeLabel(n) {
   if (n < 1024) return n + ' B';
   if (n < 1048576) return Math.ceil(n / 1024) + ' KB';
   return (n / 1048576).toFixed(1) + ' MB';
-}
-async function workspace() {
-  const s = await active(),
-    cwd = s.cwd;
-  const box = panel('添加工作区文件');
-  const input = node('input'),
-    list = node('div', null, 'file-list');
-  input.type = 'search';
-  input.placeholder = '搜索文件';
-  input.setAttribute('aria-label', '搜索文件');
-  box.append(input, node('small', cwd), list);
-  input.focus();
-  list.textContent = '正在读取…';
-  const result = await rpc('workspace/files', { session_id: s.session_id });
-  if (!box.contains(input)) return;
-  if (result.truncated) box.append(node('small', '仅显示前 20,000 个文件'));
-  input.oninput = () => {
-    list.replaceChildren();
-    const query = input.value.trim().toLowerCase();
-    for (const name of result.files
-      .filter((path) => path.toLowerCase().includes(query))
-      .slice(0, 100)) {
-      const b = button(name, () => {
-        if (s !== current || s.cwd !== cwd) throw new Error('工作目录已更改');
-        $('panel').close();
-        attach([{ name, workspace: true, cwd, size: 0 }]);
-      });
-      b.prepend(icon('doc'));
-      list.append(b);
-    }
-    if (!list.childElementCount) list.textContent = '没有匹配的文件';
-  };
-  input.oninput();
 }
 async function historyImage(s, id) {
   const target = commands.agentPath();
@@ -1825,8 +1796,7 @@ function controls() {
   const folder = s?.cwd?.split(/[\\/]/).filter(Boolean).pop() || s?.cwd || '工作目录';
   $('cwd').querySelector('span').textContent = folder;
   $('cwd').title = s?.cwd || '工作目录';
-  $('cwd').hidden = !!path || devices.mobile;
-  $('browse').hidden = !!path || !devices.mobile;
+  $('cwd').hidden = !!path || (devices.mobile && !!desktop && !devices.selected);
   const follow = busy && !commands.isCommand() && !path;
   const running = follow && !staged().length && !$('input').value.trim();
   const steer = followMode(s) === 'steer';
@@ -1848,8 +1818,7 @@ function controls() {
   for (const key of ['cwd', 'model'])
     $(key).disabled = busy || !!s?.sending || connecting || commands.inAgent();
   for (const key of ['new', 'search', 'tasks']) $(key).disabled = connecting;
-  $('add').disabled = connecting || commands.inAgent();
-  $('browse').disabled = $('add').disabled || !!(s?.sending || s?.pendingInput);
+  $('add').disabled = connecting || commands.inAgent() || !!(s?.sending || s?.pendingInput);
 }
 function resizeInput() {
   const el = $('input');
@@ -1869,31 +1838,6 @@ function panel(label, anchor) {
   $('details').replaceChildren();
   showDialog(p);
   return $('details');
-}
-function menu(anchor, items, heading = '') {
-  const box = panel(anchor.getAttribute('aria-label'), anchor);
-  if (heading) box.append(node('small', heading, 'caption'));
-  for (const [label, run, symbol, description, selected] of items) {
-    if (!label) {
-      box.append(node('hr'));
-      continue;
-    }
-    const b = button('', () => {
-      $('panel').close();
-      return run();
-    });
-    if (symbol) b.append(icon(symbol));
-    const name = node('span');
-    name.append(node('strong', label));
-    if (description) name.append(node('small', description));
-    b.append(name);
-    if (selected) {
-      b.setAttribute('aria-pressed', 'true');
-      b.append(icon('check'));
-    }
-    box.append(b);
-  }
-  placeMenu(anchor);
 }
 let modelCatalog,
   modelLevels = new Map();
@@ -2045,7 +1989,7 @@ async function chooseDirectory() {
   }
   if (desktop && !devices.selected && !devices.mobile)
     return pick(await desktop.invoke('choose_directory', { cwd }));
-  const anchor = devices.mobile ? $('add') : $('cwd'),
+  const anchor = $('cwd'),
     box = panel('工作目录', anchor);
   const field = node('input');
   field.value = cwd;
@@ -2367,27 +2311,6 @@ if (!devices.mobile) {
     if (e.key === 'F2') rename(current?.session_id, $('title'));
   };
 }
-$('add').onclick = () =>
-  menu($('add'), [
-    ...(!devices.mobile ? [['添加文件或图片', () => $('picker').click(), 'clip']] : []),
-    ['添加工作区文件', workspace, 'doc'],
-    ...(devices.mobile && (!desktop || devices.selected) && !$('cwd').disabled
-      ? [['切换工作目录', chooseDirectory, 'folder', $('cwd').title]]
-      : []),
-    [
-      '插入代码块',
-      () => {
-        const input = $('input');
-        const start = input.selectionStart;
-        const selected = input.value.slice(start, input.selectionEnd);
-        input.setRangeText('```\n' + selected + '\n```', start, input.selectionEnd);
-        input.setSelectionRange(start + 4, start + 4 + selected.length);
-        input.focus();
-        input.oninput();
-      },
-      'doc',
-    ],
-  ]);
 $('new').onclick = action(() => openSession());
 $('scroll').onscroll = updateBottom;
 // 展开卡片、图片加载和输入框增高都可能改变距底部的距离，却不触发 scroll。

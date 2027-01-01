@@ -280,6 +280,11 @@ fn prompt_cancel_and_read_while_busy() {
     assert!(t.is_string());
     assert_eq!(c.call("session/state", key.clone())["turn_id"], t);
     c.call("session/history", key.clone());
+    std::fs::write(s.work.join("follow.rs"), "").unwrap();
+    assert_eq!(
+        c.call("workspace/files", key.clone())["files"],
+        json!(["follow.rs"])
+    );
     assert_eq!(
         c.request("turn/retry", key.clone())["error"]["code"],
         -32001

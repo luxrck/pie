@@ -392,10 +392,13 @@ impl Connection {
             }
             "workspace/files" => {
                 let root = if p.get("session_id").is_some() {
+                    // Follow-up drafts can reference files while the turn owns Pie.
                     find(required(p, "session_id")?)?
-                        .idle()?
-                        .config
-                        .effective_cwd()
+                        .view
+                        .lock_ok()
+                        .cwd()
+                        .ok_or("工作目录不可用")?
+                        .into()
                 } else {
                     config.effective_cwd()
                 };

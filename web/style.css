@@ -1148,9 +1148,6 @@ body.resizing {
 .menu input:not([type='range']) {
   margin: 5px;
 }
-.menu button strong {
-  font-weight: 450;
-}
 .menu svg {
   width: 16px;
   color: var(--sub);
@@ -1575,21 +1572,6 @@ summary .right {
   width: 146px;
   height: 100px;
   object-fit: contain;
-}
-.file-list {
-  display: grid;
-  gap: 3px;
-  max-height: 46dvh;
-  overflow: auto;
-}
-.file-list button:not(.icon) {
-  justify-content: start;
-  text-align: left;
-  background: none;
-  overflow-wrap: anywhere;
-}
-.file-list button:hover {
-  background: var(--chip);
 }
 @media (max-width: 520px) {
   #cwd span,
@@ -2591,8 +2573,13 @@ dialog.popover {
     height: 44px;
     color: var(--ink);
   }
-  .mobile .controls :is(#add, #browse) {
+  .mobile .controls :is(#add, #cwd) {
     width: 44px;
+    height: 44px;
+    color: var(--ink);
+  }
+  .mobile #cwd :is(span, .down) {
+    display: none;
   }
   .mobile .controls #context {
     color: #32bd5d;

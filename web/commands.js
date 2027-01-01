@@ -49,9 +49,13 @@ const commands = (() => {
     active.scrollIntoView({ block: 'nearest' });
   }
   function accept(i) {
-    const { start, end, value } = choices[i];
+    const { start, end, value, file } = choices[i];
     hide();
-    input().setRangeText(value, start, end, 'end');
+    if (file) {
+      const cwd = (current || defaults).cwd;
+      if (!attach([{ name: value, workspace: true, cwd, size: 0 }])) return;
+    }
+    input().setRangeText(file ? '' : value, start, end, 'end');
     input().focus();
     input().oninput();
   }
@@ -82,7 +86,7 @@ const commands = (() => {
       end = field.selectionStart;
     if (connecting || field.readOnly || e?.isComposing || end !== field.selectionEnd) return;
     const text = field.value.slice(0, end),
-      match = text.match(/(?:^|\s)@([^\s@]*)$/);
+      match = text.match(/(?:^|[\s\p{Script=Han}，。！？、：（])@([^\s@]*)$/u);
     let start = 0,
       rows = [],
       file = false;
@@ -96,7 +100,7 @@ const commands = (() => {
         rows = result.files
           .filter((path) => path.toLowerCase().includes(prefix))
           .slice(0, 40)
-          .map((path) => [path, '工作区文件', path + ' ']);
+          .map((path) => [path, '工作区文件']);
       } else if (text.startsWith('/') && end === field.value.length) {
         const available = catalog.filter(
           (c) => (!s?.turn_id || c.allow_busy) && (!agent || agentCommands.includes(c.name)),
@@ -173,7 +177,7 @@ const commands = (() => {
       row.append(node('strong', c.name), node('small', c.description));
       el.append(row);
     }
-    el.append(node('small', '@ 补全文件路径 · Tab 补全 · Esc 返回或停止回合'));
+    el.append(node('small', '@ 添加工作区文件 · Tab 补全 · Esc 返回或停止回合'));
   }
   function reset() {
     navigation++;
@@ -447,7 +451,10 @@ const commands = (() => {
     inAgent: () => !!agent,
     agentPath: () => agent,
     status: (s) => execute('/status', '', s),
-    invalidateFiles: () => (fileRequest = null),
+    invalidateFiles() {
+      fileRequest = null;
+      hide();
+    },
     reset,
   };
 })();
