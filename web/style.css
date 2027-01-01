@@ -2089,8 +2089,39 @@ dialog.popover {
 #panel.sheet-modal #details {
   overflow: clip;
 }
-.device-back {
-  order: -1;
+.mobile #panel.devices .heading:has(.device-tool) {
+  position: relative;
+  justify-content: center;
+  min-height: 44px;
+}
+#panel .heading:has(.device-tool) [data-icon="close"] {
+  display: none;
+}
+.mobile #panel.devices .heading button.device-tool {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  border-radius: 50%;
+  border: 4px solid transparent;
+  background: var(--chip) padding-box;
+  color: var(--ink);
+}
+.mobile #panel.devices .heading .device-tool:first-child {
+  left: -3px;
+}
+.mobile #panel.devices .heading .device-tool:last-child {
+  right: -3px;
+}
+.device-tool svg {
+  width: 19px;
+  height: 19px;
+  stroke-width: 1.95;
+}
+.device-tool svg.qr {
+  width: 18px;
+  height: 18px;
+  stroke-width: 2.1;
 }
 .device-back svg.right {
   width: 20px;
@@ -2187,9 +2218,6 @@ dialog.popover {
   stroke-width: 3;
   animation: turn 0.85s linear infinite;
 }
-.page + .device-link {
-  margin-top: 6px;
-}
 /* Mobile. Only the controls float over the conversation. Text stays on the page. */
 @media (max-width: 740px) {
   body.mobile {
@@ -2211,6 +2239,12 @@ dialog.popover {
   }
   .mobile.keyboard {
     --safe-bottom: 8px;
+  }
+  body.mobile.keyboard-step:has(#welcome:not([hidden])):not(:has(dialog[open])) {
+    transition: height 320ms cubic-bezier(.21, .75, .2, 1);
+  }
+  .mobile.keyboard-step:has(#welcome:not([hidden])) #dock {
+    transition: margin-bottom 320ms cubic-bezier(.21, .75, .2, 1);
   }
   .mobile main {
     position: relative;
@@ -2288,6 +2322,10 @@ dialog.popover {
   }
   .mobile #welcome {
     padding: 12px;
+    transition: scale 320ms cubic-bezier(.21, .75, .2, 1);
+  }
+  .mobile.keyboard #welcome {
+    scale: .92;
   }
   .mobile #welcome h1 {
     font-size: 27px;
@@ -2420,8 +2458,8 @@ dialog.popover {
   .mobile #panel.devices .heading {
     justify-content: center;
     position: relative;
-    height: 62px;
-    padding-top: 22px;
+    height: 65px;
+    padding-top: 21px;
     margin-top: -22px;
   }
   .mobile #panel.devices::before {
@@ -2443,10 +2481,7 @@ dialog.popover {
     width: 36px;
     height: 36px;
   }
-  .mobile #panel.devices .heading .device-back {
-    left: 0;
-  }
-  .mobile #panel.devices .heading button:not(.device-back) {
+  .mobile #panel.devices .heading button:not(.device-tool) {
     right: 0;
   }
   .mobile #panel.devices .device-row,

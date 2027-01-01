@@ -134,6 +134,7 @@ if (devices.mobile) {
   paths.sidebarClosed = 'M3 7H21M3 15H15';
   const viewport = window.visualViewport;
   let fitting = false;
+  let lastHeight, lastWidth;
   const fit = () => {
     if (!viewport || viewport.scale !== 1) return;
     // WKWebView may pan the whole page while revealing the keyboard.
@@ -147,6 +148,14 @@ if (devices.mobile) {
       const body = document.body;
       const scroll = $('scroll');
       const follow = !scroll.hidden && nearBottom(scroll);
+      // Some WebViews report the keyboard in one jump. Follow continuous
+      // resize events directly instead of restarting a transition every frame.
+      if (viewport.height !== lastHeight || viewport.width !== lastWidth) {
+        body.classList.toggle('keyboard-step',
+          viewport.width === lastWidth && Math.abs(viewport.height - lastHeight) > 100);
+        lastHeight = viewport.height;
+        lastWidth = viewport.width;
+      }
       body.style.setProperty('--viewport-height', viewport.height + 'px');
       body.classList.toggle('keyboard', document.documentElement.clientHeight - viewport.height > 100);
       if (follow) scroll.scrollTop = scroll.scrollHeight;

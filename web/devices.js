@@ -145,7 +145,6 @@ const devices = (() => {
 
   function sheet(label, { anchor, back, full } = {}) {
     const reuse = mobile && !full && p.open && p.f7Modal?.type === 'sheet';
-    const reverse = !back || (back === drawer && p.querySelector('.device-back'));
     const height = reuse && $('details').offsetHeight;
     reset();
     const box = reuse ? $('details') : panel(label, anchor);
@@ -163,13 +162,13 @@ const devices = (() => {
       return content;
     }
     if (back) {
-      const b = iconButton('right', back === drawer ? '返回设备列表' : '返回添加设备', back);
-      b.classList.add('device-back');
-      p.querySelector('.heading').append(b);
+      const b = iconButton('right', '返回设备列表', drawer);
+      b.classList.add('device-tool', 'device-back');
+      p.querySelector('.heading').prepend(b);
     }
     if (reuse) {
-      box.classList.add(reverse ? 'router-transition-backward' : 'router-transition-forward');
-      content.classList.add(reverse ? 'page-previous' : 'page-next');
+      box.classList.add(back ? 'router-transition-forward' : 'router-transition-backward');
+      content.classList.add(back ? 'page-next' : 'page-previous');
       // Animate the sheet's change in height along with the incoming page.
       queueMicrotask(() => {
         if (!content.isConnected || motion.matches) return;
@@ -192,7 +191,7 @@ const devices = (() => {
     return content;
   }
   function dismiss() {
-    if (mobile && p.matches('.scanner, .pin-page')) return addDevice();
+    if (mobile && p.matches('.scanner, .pin-page')) return drawer();
     const sheet = p.f7Modal;
     if (sheet?.type !== 'sheet') return p.close();
     return new Promise(resolve => {
@@ -203,7 +202,7 @@ const devices = (() => {
   }
   function reset() {
     cleanup?.();
-    p.querySelector('.device-back')?.remove();
+    p.querySelectorAll('.device-tool').forEach(b => b.remove());
     $('details').classList.remove('router-transition-forward', 'router-transition-backward');
     cleanup = chooser = invite = pairing = null;
   }
@@ -247,21 +246,21 @@ const devices = (() => {
     chooser();
   }
 
-  function addDevice() {
-    sheet('添加设备', { back: drawer }).append(
-      link('配对', 'scan', scan),
-      link('显示本机配对码', 'keypad', pair),
-    );
-  }
-
   function drawer() {
     const box = sheet('切换设备');
+    const heading = p.querySelector('.heading');
+    const connect = iconButton('scan', '配对', scan);
+    const code = iconButton('qr', '本机配对码', pair);
+    connect.classList.add('device-tool');
+    code.classList.add('device-tool');
+    heading.prepend(connect);
+    heading.append(code);
     const page = node('div', null, 'page');
     const scroll = node('div', null, 'page-content device-list list sortable sortable-enabled');
     const list = node('ul');
     scroll.append(list);
     page.append(scroll);
-    box.append(page, link('添加设备', 'plus', addDevice));
+    box.append(page);
     const menu = $('device-menu');
     const saveOrder = () => {
       const order = Array.from(list.children, row => row.dataset.id);
@@ -420,7 +419,7 @@ const devices = (() => {
     );
   }
   async function pair() {
-    const box = mobile ? sheet('本机配对码', { back: addDevice }) : tabs(false);
+    const box = mobile ? sheet('本机配对码', { back: true }) : tabs(false);
     const area = node('div', null, 'device-code');
     const note = node('p', '配对后双方可操作会话和执行工具。');
     box.append(area, note);
@@ -518,7 +517,7 @@ const devices = (() => {
       const value = await desktop.invoke('pair_input');
       if (!value || !box.isConnected || !p.open) return;
       const params = /^\d{6}$/.test(value) ? { code: value } : invitation(value);
-      return join(sheet('连接设备', { back: addDevice }), params);
+      return join(sheet('连接设备', { back: true }), params);
     } catch (e) {
       if (box.isConnected && p.open) error(box, e);
     }
@@ -541,7 +540,7 @@ const devices = (() => {
     pin.append(digits, ...slots);
     form.append(pin);
     const submit = submitForm(form, '配对', () =>
-      join(sheet('连接设备', { back: addDevice }), { code: digits.value }));
+      join(sheet('连接设备', { back: true }), { code: digits.value }));
     box.append(link('扫码配对', 'scan', scan));
     submit.disabled = true;
     digits.oninput = () => {
@@ -592,7 +591,7 @@ const devices = (() => {
         for (let i = 0; i < rgb.length; i += 4) pixels += String.fromCharCode(rgb[i + 1]);
         const url = await rpc('device/scan', { pixels: btoa(pixels) });
         if (url?.startsWith('pie://pair/') && box.isConnected && p.open)
-          return join(sheet('连接设备', { back: addDevice }), invitation(url));
+          return join(sheet('连接设备', { back: true }), invitation(url));
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     } catch (e) {
@@ -691,7 +690,8 @@ const devices = (() => {
       both: 'M7 9L12 4L17 9M7 15L12 20L17 15',
       settings:
         'M3 7H10M14 7H21M3 17H6M10 17H21M14 7A2 2 0 1 1 10 7A2 2 0 1 1 14 7M10 17A2 2 0 1 1 6 17A2 2 0 1 1 10 17',
-      scan: 'M3 9V3H9M15 3H21V9M21 15V21H15M9 21H3V15M6 12H18',
+      scan: 'M3 9V5Q3 3 5 3H9M15 3H19Q21 3 21 5V9M21 15V19Q21 21 19 21H15M9 21H5Q3 21 3 19V15M5 12H19',
+      qr: 'M2.5 2.5H9V9H2.5ZM15 2.5H21.5V9H15ZM2.5 15H9V21.5H2.5ZM14 14H16.5V16.5H14ZM21.5 14V15M14 21.5H15M19.5 19.5H21.5V21.5H19.5Z',
       keypad:
         'M6 5H6.1M12 5H12.1M18 5H18.1M6 12H6.1M12 12H12.1M18 12H18.1M6 19H6.1M12 19H12.1M18 19H18.1',
     });

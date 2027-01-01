@@ -161,6 +161,7 @@ test('Framework7 keeps the mobile toolbar fixed while the keyboard and push pane
     visualViewport.dispatchEvent(new Event('resize'));
   });
   await page.waitForFunction(() => document.body.offsetHeight === 406);
+  await page.waitForFunction(() => getComputedStyle($('welcome')).scale === '0.92');
   assert.deepEqual(await toolbar(), initial);
   assert.ok((await page.locator('#composer').boundingBox()).y < before.y - 300);
   await page.evaluate(() => {
@@ -168,6 +169,7 @@ test('Framework7 keeps the mobile toolbar fixed while the keyboard and push pane
     visualViewport.dispatchEvent(new Event('resize'));
   });
   await page.waitForFunction(() => document.body.offsetHeight === 810);
+  await page.waitForFunction(() => getComputedStyle($('welcome')).scale === 'none');
   await page.evaluate(() => $('sidebar').click());
   assert.ok(await page.isVisible('#sidebar'));
   await page.waitForFunction(() => {
@@ -956,19 +958,21 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.tap('#composer', { position: {x: 88, y: 6} });
   assert.ok(await phone.evaluate(() => document.activeElement === $('input')));
   await phone.click('#host');
-  const addDevice = () => phone.getByText('添加设备', { exact: true }).tap();
-  assert.deepEqual(await phone.locator('.device-content > button').allTextContents(), ['添加设备']);
-  await addDevice();
   const pairButton = page => page.getByRole('button', { name: '配对', exact: true });
+  const codeButton = page => page.getByRole('button', { name: '本机配对码', exact: true });
   const back = page => page.getByRole('button', { name: '返回设备列表' });
-  assert.deepEqual(await phone.locator('.device-content > button').allTextContents(), ['配对', '显示本机配对码']);
-  assert.equal(await phone.locator('.device-content').evaluate(el => getComputedStyle(el).animationName),
-    'ios-page-next-to-current');
+  await phone.evaluate(() => Promise.all($('panel').getAnimations().map(a => a.finished)));
+  assert.equal(await phone.locator('#panel .heading button:visible').count(), 2);
+  assert.equal(await phone.locator('.device-content > button').count(), 0);
+  assert.doesNotMatch(await phone.locator('#panel').innerText(), /添加设备/);
+  const left = await pairButton(phone).boundingBox();
+  const right = await codeButton(phone).boundingBox();
+  assert.deepEqual([left.width, left.height, right.width, right.height], [44, 44, 44, 44]);
+  assert.equal(left.y, right.y);
+  assert.equal(left.x, phone.viewportSize().width - right.x - right.width);
+  assert.ok(left.x < 24);
   await pairButton(phone).tap();
   assert.equal(await phone.evaluate(() => window.pairOpened), 1);
-  await back(phone).tap();
-  assert.equal(await phone.locator('.device-content').evaluate(el => getComputedStyle(el).animationName),
-    'ios-page-previous-to-current');
   await phone.locator('.device-row').waitFor();
   await phone.keyboard.press('Escape');
   await mac.click('#new');
@@ -977,16 +981,13 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.click('#host');
   assert.equal(await phone.locator('.device-tabs, .device-code').count(), 0);
   assert.doesNotMatch(await phone.locator('#panel').innerText(), /SSH|端口|主机名/);
-  await addDevice();
-  await phone.keyboard.press('Escape');
-  await phone.locator('.device-row').waitFor();
-  await phone.keyboard.press('Escape');
+  await phone.touchscreen.tap(160, 170);
+  await phone.locator('#panel').waitFor({ state: 'hidden' });
   const android = await app(390, true);
   await android.evaluate(() => {
     navigator.mediaDevices.getUserMedia = () => new Promise(() => {});
   });
   await android.click('#host');
-  await android.getByRole('button', { name: '添加设备', exact: true }).click();
   await pairButton(android).tap();
   await android.getByText('输入配对码', { exact: true }).click();
   assert.equal(await android.locator('#panel input').count(), 1);
@@ -999,11 +1000,11 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.deepEqual(await android.locator('.pin span').allTextContents(), [...'012345']);
   assert.equal(await android.getByLabel('配对码', { exact: true }).inputValue(), '012345');
   await android.getByRole('button', { name: '关闭', exact: true }).tap();
-  await back(android).waitFor();
+  await codeButton(android).waitFor();
   await pairButton(android).tap();
   await android.locator('#panel.scanner').waitFor();
   await android.keyboard.press('Escape');
-  await back(android).tap();
+  await pairButton(android).waitFor();
   await android.locator('.device-row').waitFor();
   await android.keyboard.press('Escape');
   await mac.click('#device');
@@ -1025,16 +1026,14 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(decoded.split('/')[4].slice(-6), code);
   assert.match(decoded.split('/')[5], /^[\w-]{43}$/);
   await phone.click('#host');
-  await addDevice();
   await android.click('#host');
-  await android.getByRole('button', { name: '添加设备', exact: true }).click();
   await pairButton(android).tap();
   const camera = await android.locator('#panel video').boundingBox();
   assert.deepEqual(camera, { x: 0, y: 0, ...android.viewportSize() });
   await android.getByText('输入配对码', { exact: true }).click();
   assert.equal(await android.locator('.scanner').count(), 0);
   await android.keyboard.press('Escape');
-  await back(android).waitFor();
+  await codeButton(android).waitFor();
   await android.evaluate(() => {
     navigator.mediaDevices.getUserMedia = async () => { throw Error('permission denied'); };
   });
@@ -1042,7 +1041,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await pin.waitFor();
   await android.getByText(/无法扫码/).waitFor();
   await android.keyboard.press('Escape');
-  await back(android).waitFor();
+  await codeButton(android).waitFor();
   // Feed the real QR through the scanner with a virtual camera.
   await android.evaluate((url) => {
     navigator.mediaDevices.getUserMedia = async () => {
@@ -1226,12 +1225,14 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await holdDevice(away);
   assert.equal(await phone.locator('#device-menu small').innerText(), 'Offline');
   await phone.keyboard.press('Escape');
-  await addDevice();
-  await phone.getByText('显示本机配对码').click();
+  await codeButton(phone).tap();
   await phone.waitForSelector('.pair-code');
-  await phone.getByRole('button', { name: '返回添加设备' }).tap();
-  await pairButton(phone).waitFor();
+  assert.equal(await phone.locator('.device-content').evaluate(el => getComputedStyle(el).animationName),
+    'ios-page-next-to-current');
   await back(phone).tap();
+  assert.equal(await phone.locator('.device-content').evaluate(el => getComputedStyle(el).animationName),
+    'ios-page-previous-to-current');
+  await pairButton(phone).waitFor();
   await phone.locator('.device-row').first().waitFor();
   assert.equal(await phone.locator('.device-tabs').count(), 0);
   await mac.click('#device');
