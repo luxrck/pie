@@ -1192,6 +1192,10 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(await phone.locator('#device .device-status.online').count(), 1);
   assert.ok(await phone.isVisible('#host .device-status.online'));
   await phone.locator('.device-row').nth(1).click();
+  // First visit from the title bar must not open the sidebar to offer a session.
+  await phone.waitForFunction(() => !connecting && devices.selected && sessions.length);
+  assert.equal(await phone.getAttribute('#sidebar', 'aria-expanded'), 'false');
+  await phone.tap('#sidebar');
   await phone.waitForSelector('.session');
   assert.ok(await phone.isHidden('#cwd'));
   const width = (await phone.locator('aside').boundingBox()).width;
@@ -1273,10 +1277,17 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.locator('.device-row').first().click();
   await phone.waitForFunction(() => !connecting && !devices.selected);
   assert.equal(await phone.inputValue('#input'), 'phone draft');
+  assert.equal(await phone.getAttribute('#sidebar', 'aria-expanded'), 'false');
+  // Switching from the sidebar keeps it open even when restoring an existing chat.
+  await phone.tap('#sidebar');
+  await phone.waitForFunction(() => ui.panel.allowOpen && sidebarPanel.opened);
   await phone.click('#device');
   await phone.locator('.device-row').nth(1).click();
   await phone.waitForFunction(() => current && current.title === '共享对话');
   assert.equal(await phone.inputValue('#input'), 'remote draft');
+  assert.equal(await phone.getAttribute('#sidebar', 'aria-expanded'), 'true');
+  await phone.tap('#sidebar');
+  await phone.waitForFunction(() => ui.panel.allowOpen && !sidebarPanel.opened);
   await phone.click('#host');
   const deviceRows = phone.locator('.device-item');
   const deviceIds = () => deviceRows.evaluateAll(rows => rows.map(row => row.dataset.id));
@@ -1348,6 +1359,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     window.events.onmessage({ method: 'device/changed', params: await rpc('device/list') });
   });
   await phone.waitForFunction(() => !connecting && current && !!document.querySelector('#device .online'));
+  assert.equal(await phone.getAttribute('#sidebar', 'aria-expanded'), 'false');
   assert.ok(await phone.isVisible('#host .device-status.online'));
   await holdDevice(deviceRows.first());
   await phone.getByRole('button', { name: '删除设备' }).tap();

@@ -839,19 +839,16 @@ function showConversation(data) {
   renderMessages(data, true);
   if (path) crumbs.scrollLeft = crumbs.scrollWidth;
 }
-function select(s) {
-  if (current === s && !$('scroll').hidden && !commands.inAgent()) {
-    if (compact.matches) fold(true);
-    return;
-  }
-  saveConversation();
-  commands.reset();
+function select(s, keepSidebar = false) {
   // A reconnect can restore a session underneath the iOS device picker.
   const picker = $('panel').open && $('panel').querySelector('.device-list');
+  if (compact.matches && !keepSidebar && !picker) fold(true);
+  if (current === s && !$('scroll').hidden && !commands.inAgent()) return;
+  saveConversation();
+  commands.reset();
   if ($('panel').open && !picker) $('panel').close();
   current = s;
   if (s) s.unread = false;
-  if (compact.matches && !picker) fold(true);
   sidebar();
   showConversation(s);
 }
@@ -868,7 +865,7 @@ function forkButton(id, afterMessage) {
     b.disabled = true;
     controls();
     try {
-      await openSession(id, { after_message: afterMessage });
+      await openSession(id, { fork: { after_message: afterMessage } });
     } finally {
       forking.delete(id);
       b.disabled = forkBusy(id);
@@ -880,10 +877,10 @@ function forkButton(id, afterMessage) {
   b.disabled = forkBusy(id);
   return b;
 }
-async function openSession(id, fork) {
+async function openSession(id, { fork, keepSidebar } = {}) {
   clearTimeout(selectionTimer);
   if (!fork && opened.has(id)) {
-    select(opened.get(id));
+    select(opened.get(id), keepSidebar);
     return;
   }
   const method = fork ? 'session/fork' : id ? 'session/resume' : 'session/new';
@@ -901,7 +898,7 @@ async function openSession(id, fork) {
     fileDrafts.set(s.session_id, staged());
     fileDrafts.delete(undefined);
   }
-  select(s);
+  select(s, keepSidebar);
   if (initial) drafts.delete(undefined);
   await list();
   return s;

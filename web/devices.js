@@ -135,8 +135,7 @@ const devices = (() => {
       showConversation();
       await initialize();
       if (previous?.id && sessions.some((r) => r.session_id === previous.id))
-        await openSession(previous.id);
-      if (compact.matches && !current && !picker) fold(false);
+        await openSession(previous.id, { keepSidebar: true });
     } finally {
       switching = false;
     }
