@@ -5,11 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-mcp = ["dep:rmcp"]
 web = ["dep:axum", "dep:futures-util"]
 
 [dependencies]
-rmcp = { version = "3.17.1", default-features = false, features = ["server", "transport-io"], optional = true }
 pie-core.workspace = true
 base64.workspace = true
 ignore.workspace = true

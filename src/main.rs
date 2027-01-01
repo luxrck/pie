@@ -526,17 +526,7 @@ fn build_registry(
     storage: &pie::Storage,
     cli: &Cli,
 ) -> Result<Registry, String> {
-    // 工具集：先装出**全量**（目前只有内置），再按 `--tools` 裁剪。
-    //
-    // 工具集：内置 + `<数据根>/extensions/` 里**导出 `run` 的 `.wasm`**。
-    //
-    // 插件系统（Python 长活宿主 / shell 脚本）已于 2026-12 退役，换 bin tool 与 wasm 扩展
-    // （`docs/tool-contract.md` / `docs/wasm-extension.md`）。目录是**混装**的：一个 artifact
-    // 是工具还是扩展由它自己导出的 facet 决定（`crate::extensions`）。bin 工具的执行器还没接，
-    // 扫描时会明确告警「可执行但没接」而不是静默忽略。
-    //
-    // ⚠ 顺序要紧：`--tools` 里非内置的名字要先跟动态工具对（对上 = 放行该工具，
-    // 对不上 = shell 子命令白名单），所以动态工具得先装、名字先知道。
+    // 先装扩展再裁剪，避免把动态工具名误判成 shell 子命令。
     let registry = Registry::builtins(config.tool_defaults());
     // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
     let registry = pie::extensions::install_tools(registry, &storage.extension_dirs());
@@ -560,24 +550,25 @@ fn build_registry(
         }
         return Ok(registry);
     }
-    // 工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 默认集。
+    // 工具清单：`--tools`（命令行）> 配置 `[expose] tools` > 默认集。
     let spec = effective_spec(cli.tools.as_deref(), config);
-    let registry = pie_cu::tool::for_spec(registry, spec.as_deref(), config.mcp.spec.as_deref())?;
+    if cli.tools.is_some() {
+        return pie_cu::tool::from_spec(spec.as_deref(), registry);
+    }
+    let registry = pie_cu::tool::configured(registry, spec.as_deref(), config)?;
     // 配置里的清单是**静态**的：不认识的 token 会按 `--tools` 语法落进 shell 子命令白名单
     // （`["core","tsak"]` 静默变成「只有受限 bash、只许 tsak」）→ 拼错得看得见。
-    if cli.tools.is_none()
-        && let Some(tokens) = config.tools.spec.as_deref()
-    {
+    if let Some(tokens) = config.expose.tools.as_deref() {
         let unknown = pie::tools::unknown_spec_tokens(tokens, &registry);
         if !unknown.is_empty() {
             pie::notice::warn(format!(
-                "配置里的 `[tools] spec` 有认不出的名字：{}（按 shell 子命令白名单处理；\
+                "配置里的 `[expose] tools` 有认不出的名字：{}（按 shell 子命令白名单处理；\
                  拼错了就改掉，只想用默认那几件就写 `core`）",
                 unknown.join(", ")
             ));
         }
     }
-    tools_from_spec(spec.as_deref(), registry)
+    pie::mcp::install(tools_from_spec(spec.as_deref(), registry)?, config)
 }
 
 fn list_mcp(
@@ -737,7 +728,7 @@ async fn run(cli: Cli) -> i32 {
                         return 2;
                     }
                 };
-                match pie::server::mcp::serve(pie).await {
+                match pie::mcp::serve(pie).await {
                     Ok(()) => 0,
                     Err(e) => {
                         eprintln!("MCP 服务失败：{e}");
@@ -1169,13 +1160,13 @@ fn resolve_workspace(cli: &Cli) -> Result<Option<std::path::PathBuf>, String> {
     Ok(None)
 }
 
-/// 生效的工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 都不给（`None` = 默认集）。
+/// 生效的工具清单：`--tools`（命令行）> 配置 `[expose] tools` > 都不给（`None` = 默认集）。
 ///
-/// `Some("")`（配置里 `spec = []`）是「一个工具都不装」，不能被当成「没写」。
+/// `Some("")`（配置里 `tools = []`）是「一个工具都不装」，不能被当成「没写」。
 fn effective_spec(cli_tools: Option<&str>, config: &config::Config) -> Option<String> {
     match cli_tools {
         Some(spec) => Some(spec.to_string()),
-        None => config.tools.spec_joined(),
+        None => config.expose.spec(),
     }
 }
 
@@ -1674,6 +1665,29 @@ mod tests {
     }
 
     #[test]
+    fn mcp_client_selection_does_not_enable_the_server_or_cu_repl() {
+        let config: config::Config = toml::from_str("[expose]\ntools = []\nmcp = ['cu']").unwrap();
+        let storage = pie::Storage::at(
+            std::env::temp_dir().join(format!("pie-mcp-selection-{}", std::process::id())),
+        );
+        let registry = build_registry(&config, &storage, &cli(&[])).unwrap();
+        assert_eq!(registry.names().len(), 6);
+        assert!(registry.get("cu__windows").is_some());
+        assert!(registry.get("cu").is_none());
+        assert!(registry.operation("cu/run").is_none());
+        let server = build_registry(&config, &storage, &cli(&["mcp"])).unwrap();
+        assert!(!server.operations().any(|r| r.alias("mcp").is_some()));
+        let tools = build_registry(&config, &storage, &cli(&["--tools", "read"])).unwrap();
+        assert_eq!(tools.names(), ["read"]);
+        let bad: config::Config = toml::from_str(
+            "[expose]\nmcp = [{ name = 'bad', command = 'pie-command-does-not-exist' }]",
+        )
+        .unwrap();
+        assert!(build_registry(&bad, &storage, &cli(&["mcp", "--list"])).is_ok());
+        assert!(build_registry(&bad, &storage, &cli(&["mcp", "cu"])).is_ok());
+    }
+
+    #[test]
     fn desktop_tool_is_only_enabled_when_selected() {
         let config = config::Config::default();
         assert_eq!(
@@ -1694,12 +1708,12 @@ mod tests {
         );
     }
 
-    /// 工具清单的优先级：`--tools` > 配置 `[tools] spec` > 默认集（都不给）；
-    /// `spec = []` 是「一个都不装」，与「不写」不是一回事。
+    /// 工具清单的优先级：`--tools` > 配置 `[expose] tools` > 默认集（都不给）；
+    /// `tools = []` 是「一个都不装」，与「不写」不是一回事。
     #[test]
     fn tool_spec_prefers_cli_then_config() {
         let config: config::Config =
-            toml::from_str("[tools]\nspec = [\"core\", \"task\"]\n").unwrap();
+            toml::from_str("[expose]\ntools = [\"core\", \"task\"]\n").unwrap();
         assert_eq!(
             effective_spec(Some("read"), &config).as_deref(),
             Some("read"),
@@ -1716,11 +1730,11 @@ mod tests {
             "都不给 = 默认集"
         );
 
-        let empty: config::Config = toml::from_str("[tools]\nspec = []\n").unwrap();
+        let empty: config::Config = toml::from_str("[expose]\ntools = []\n").unwrap();
         assert_eq!(
             effective_spec(None, &empty).as_deref(),
             Some(""),
-            "`spec = []` = 一个都不装"
+            "`tools = []` = 一个都不装"
         );
     }
 

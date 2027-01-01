@@ -100,6 +100,8 @@ pub mod storage;
 pub use config::Config;
 #[cfg(not(target_family = "wasm"))]
 pub use storage::{Storage, StoreType};
+#[cfg(not(target_family = "wasm"))]
+pub mod mcp;
 /// 锁毒化不当失败：`lock_ok()` / `read_ok()` / `write_ok()`。
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod sync;

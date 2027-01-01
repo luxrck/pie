@@ -2293,7 +2293,7 @@ def test_registry_isolation_and_alias_rollback():
 def test_command_conflict_keeps_the_previous_registry(tmp_path, monkeypatch):
     monkeypatch.setenv("PIE_HOME", str(tmp_path))
     config = tmp_path / "config.toml"
-    config.write_text('[commands]\nspec = ["memory/search as help"]\n')
+    config.write_text('[expose]\ncommands = ["memory/search as help"]\n')
     cfg = pie.Config.load(str(config))
     memory = pie.Registry("memory")
 
@@ -2577,3 +2577,38 @@ def extension():
     bad.write_text("def extension(): return None")
     with pytest.raises(ValueError, match="broken.py.*named"):
         pie.Pie(config)
+
+
+def test_local_mcp_transport(env, tmp_path):
+    config, _, _, model = env
+    directory = tmp_path / "pie" / "extensions"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "local.py").write_text("""
+import pie
+
+def extension():
+    registry = pie.Registry("local")
+    @registry.op(mcp=True)
+    async def count(ctx: pie.Ctx, step: int):
+        ctx.state["n"] = ctx.state.get("n", 0) + step
+        return {"n": ctx.state["n"]}
+    return registry
+""")
+    config.update({"expose": {"tools": [], "mcp": ["local"]},
+                   "tools": {"defaults": {"local__count": {"step": 2}}},
+                   "mcp": {"spec": []}})
+
+    async def check():
+        p = pie.Pie(config)
+        assert await p.apply("mcp/local/count") == {"n": 2}
+        assert await p.apply("mcp/local/count", step=3) == {"n": 5}
+        assert await p.ephemeral().apply("mcp/local/count") == {"n": 2}
+        model.tool_name = "local__count"
+        model.tool_arguments = "{}"
+        assert await p.run("count") == "搞定了"
+        assert [t["function"]["name"] for t in model.requests[0]["tools"]] == ["local__count"]
+        assert '"n":7' in model.requests[1]["messages"][-1]["content"]
+        assert await pie.arun("count", config=config) == "搞定了"
+        assert '"n":2' in model.requests[-1]["messages"][-1]["content"]
+
+    asyncio.run(check())

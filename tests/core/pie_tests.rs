@@ -6523,7 +6523,7 @@ async fn operation_exports_are_atomic_and_independent() {
         "memory/stats"
     );
     let mut config = Config::default();
-    config.commands.spec = Some(vec!["memory/search as a".into()]);
+    config.expose.commands = Some(vec!["memory/search as a".into()]);
     reg.configure(&config).unwrap();
     assert!(reg.command("/stats").unwrap().is_none());
     assert!(reg.command("/compact").unwrap().is_none());
@@ -6768,11 +6768,11 @@ async fn command_drains_deferred_writes_and_policy_is_atomic() {
     )
     .unwrap();
     let mut config = Config::default();
-    config.tools.spec = Some(vec!["memory/update as change".into()]);
-    config.commands.spec = Some(vec!["memory/update as help".into()]);
+    config.expose.tools = Some(vec!["memory/update as change".into()]);
+    config.expose.commands = Some(vec!["memory/update as help".into()]);
     assert!(r.configure(&config).is_err());
     assert_eq!(r.names(), ["memory_update"]);
-    config.commands.spec = None;
+    config.expose.commands = None;
     r.configure(&config).unwrap();
     assert_eq!(r.names(), ["change"]);
     let mut p = session();
@@ -6811,7 +6811,7 @@ async fn invalid_step_edit_is_rolled_back_before_next_listener() {
 fn bad_command_policy_does_not_replace_live_registry() {
     let mut p = session();
     let names = p.registry.names();
-    p.config.commands.spec = Some(vec!["context/clear as help".into()]);
+    p.config.expose.commands = Some(vec!["context/clear as help".into()]);
     assert!(p.tools("read").is_err());
     assert_eq!(p.registry.names(), names);
     assert!(p.registry.command("/clear").unwrap().is_some());

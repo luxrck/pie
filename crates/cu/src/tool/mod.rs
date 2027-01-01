@@ -66,6 +66,24 @@ pub fn extension(python: String) -> Registry {
     cu
 }
 
+/// Load CU declarations only when the host has selected this extension.
+pub fn configured(
+    registry: Registry,
+    spec: Option<&str>,
+    config: &pie_core::Config,
+) -> Result<Registry, String> {
+    if config
+        .expose
+        .mcp
+        .iter()
+        .any(|source| matches!(source, pie_core::config::McpSource::Local(name) if name == "cu"))
+    {
+        for_spec(registry, spec, Some(&["cu/*".into()]))
+    } else {
+        for_spec(registry, spec, config.mcp.spec.as_deref())
+    }
+}
+
 /// An MCP-only selection must never install the Python code runner.
 pub fn for_spec(
     mut registry: Registry,

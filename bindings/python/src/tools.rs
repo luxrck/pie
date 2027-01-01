@@ -204,16 +204,23 @@ pub(crate) fn selected_tools(
         }
         Ok(())
     })?;
-    let registry = pie_cu::tool::for_spec(registry, spec, config.mcp.spec.as_deref())
-        .map_err(PyValueError::new_err)?;
-    let mut registry =
-        pie::tools::tools_from_spec(spec, registry).map_err(PyValueError::new_err)?;
-    if let Some(spec) = config.mcp.spec.as_deref() {
-        registry
-            .filter("mcp", spec)
+    if let Some(spec) = spec {
+        let mut selected = pie_cu::tool::for_spec(registry, Some(spec), config.mcp.spec.as_deref())
+            .and_then(|r| pie::tools::tools_from_spec(Some(spec), r))
             .map_err(PyValueError::new_err)?;
+        if let Some(exports) = &config.mcp.spec {
+            selected
+                .filter("mcp", exports)
+                .map_err(PyValueError::new_err)?;
+        }
+        return Ok(selected);
     }
-    Ok(registry)
+    let spec = config.expose.spec();
+    let registry = pie_cu::tool::configured(registry, spec.as_deref(), config)
+        .and_then(|registry| pie::tools::tools_from_spec(spec.as_deref(), registry))
+        .map_err(PyValueError::new_err)?;
+    Python::attach(|py| py.detach(|| pie::mcp::install(registry, config)))
+        .map_err(PyValueError::new_err)
 }
 
 #[pyclass(name = "Registry", module = "pie")]
@@ -247,6 +254,21 @@ impl PyRegistry {
         Ok(Self {
             inner: registry.extract::<PyRef<Self>>()?.inner.clone(),
         })
+    }
+    /// Serve only this registry's MCP exports over stdio until the client disconnects.
+    #[pyo3(signature = (config=None))]
+    fn serve(&self, py: Python<'_>, config: Option<&PyConfig>) -> PyResult<()> {
+        let (core_config, storage) = PyConfig::resolve(config)?;
+        let mut registry = self.inner.clone();
+        registry
+            .filter("tool", &[])
+            .map_err(PyValueError::new_err)?;
+        let llm = pie::llm::LlmClient::new(&core_config).map_err(crate::pie_error)?;
+        let host = pie::Attach::Temp
+            .open(pie::Host::Inline, &core_config, &storage, llm, registry)
+            .map_err(crate::pie_error)?;
+        py.detach(|| crate::runtime().block_on(pie::mcp::serve(host)))
+            .map_err(crate::pie_error)
     }
     fn merge(&mut self, other: &Self) -> PyResult<()> {
         self.inner
@@ -284,7 +306,7 @@ impl PyRegistry {
 
     /// 按 `--tools` 那套说明裁剪：内置名启用该工具，其它名字当 shell 子命令白名单
     /// （`"read,ls,grep"` = read + 只允许 ls/grep 的 shell）。
-    /// Python 工具由你自己 `register(...)` 加进来，所以这里只能裁内置那几件。
+    /// 先加载扩展，再应用显式筛选，不连接配置中的 MCP 服务。
     #[staticmethod]
     #[pyo3(signature = (spec, config=None))]
     fn from_spec(spec: &str, config: Option<&PyConfig>) -> PyResult<Self> {

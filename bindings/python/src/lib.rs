@@ -207,7 +207,7 @@ pub(crate) fn py_to_json(value: &Bound<'_, PyAny>) -> PyResult<Value> {
 // ---------------------------------------------------------------- 模块
 
 /// `run` / `arun` 共用的默认件：`config=None` 时读 `~/.pie/config.toml`（文件不在就用默认值）；
-/// `llm` / `tools` 不传就按 config 造（内置五件）。
+/// `llm` / `tools` 不传就按配置加载工具和扩展。
 ///
 /// ⚠ 两者共用**同一处**解析：否则默认值（比如将来换默认模型/工具集）会分叉成两份。
 fn resolve_runtime(
@@ -228,7 +228,7 @@ fn resolve_runtime(
     };
     let registry = match tools {
         Some(t) => t.inner.clone(),
-        None => pie::tools::Registry::builtins(core_config.tool_defaults()),
+        None => crate::tools::selected_tools(None, &core_config, &storage)?,
     };
     Ok((core_config, storage, client, registry))
 }
@@ -236,7 +236,7 @@ fn resolve_runtime(
 /// 一次性任务（**无会话、不落盘**）：建个临时会话跑一回合，返回最终答复。**同步版**。
 ///
 /// `config=None` 时读 `~/.pie/config.toml`
-/// （文件不在就用默认值）；`llm` / `tools` 不传就按 config 造（内置五件套）。
+/// （文件不在就用默认值）；`llm` / `tools` 不传就按配置加载工具和扩展。
 ///
 /// 五个按次旋钮与 [`Session.turn`] / [`Session.aturn`] 同义（`max_steps=None` = 不限、
 /// `stream=None` = 默认流式、`parallel_tools=None` = 跟随 `Config.parallel_tools`、

@@ -318,103 +318,64 @@ pub struct PythonConfig {
     pub interpreter: Option<String>,
 }
 
-/// `[tools]` 段：**装哪些工具**（`spec`）+ **同批是否并发**（`parallel`）+ **每工具默认参数**
-/// （`defaults`）。
-///
-/// 两种拼法都认（语义等价）：
-///
-/// ```toml
-/// tools = ["core", "task"]          # 数组简写：只给清单
-/// ```
-///
-/// ```toml
-/// [tools]
-/// spec = ["core", "task"]
-/// parallel = false
-/// defaults = { bash = { _max_lines = 200 } }
-/// ```
-///
-/// 保留键只有三个（`spec` / `parallel` / `defaults`），工具名都住在 `defaults` 下面 ——
-/// 不会和保留键抢命名空间。**内存与落盘一律是表形态**：数组简写读进来也折成
-/// `spec = [...]`（`to_toml()` / `render()` 写得回来的那一份）。
-#[derive(Clone, Debug, Default)]
-pub struct ToolsConfig {
-    /// 装哪些工具（`--tools` 同语法，见 [`crate::tools::spec`]）。
-    /// `None` = 没配（默认集 `read`/`edit`/`writ`/`bash`）；`Some([])` = 一个都不装。
-    pub spec: Option<Vec<String>>,
-    /// 同一批 `tool_calls` 是否并发。`None` = 没配 → 默认 `true`（见 [`Config::parallel_tools`]）。
-    pub parallel: Option<bool>,
-    /// 每工具的默认参数（= 老的 `[tools.<name>]`）：`_` 开头的私有键一律注入，其余要 schema 里
-    /// 真有这个参数名才注入（见 `inject_arg_defaults`）。
-    pub defaults: HashMap<String, toml::Table>,
+/// Which operations Pie makes available to its own users and model.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Expose {
+    #[serde(
+        deserialize_with = "de_tool_spec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<McpSource>,
+}
+
+impl Expose {
+    pub fn spec(&self) -> Option<String> {
+        self.tools.as_ref().map(|tokens| tokens.join(","))
+    }
+}
+
+/// A local extension, a stdio program, or a Streamable HTTP endpoint.
+/// Credentials are read from the environment, never stored in the config.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum McpSource {
+    Local(String),
+    Stdio {
+        name: String,
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+    Http {
+        name: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_env: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ExportConfig {
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Allowlist for the standalone stdio server, independent of client imports.
     pub spec: Option<Vec<String>>,
 }
 
-impl ToolsConfig {
-    /// `spec` 拼成 `--tools` 的口径（逗号串）。
-    ///
-    /// **空与不给是两回事**：`None`（没配）→ 不裁；`Some(vec![])` → `Some("")` = 一个都不装。
-    pub fn spec_joined(&self) -> Option<String> {
-        self.spec.as_ref().map(|tokens| tokens.join(","))
-    }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolsConfig {
+    pub parallel: Option<bool>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub defaults: HashMap<String, toml::Table>,
 }
 
-/// 读数形态：`tools = [...]`（数组简写）或 `[tools] ...`（表）。
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ToolsRaw {
-    List(Vec<String>),
-    Table(ToolsTable),
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct ToolsTable {
-    #[serde(deserialize_with = "de_tool_spec")]
-    spec: Option<Vec<String>>,
-    parallel: Option<bool>,
-    defaults: HashMap<String, toml::Table>,
-}
-
-impl<'de> Deserialize<'de> for ToolsConfig {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(match ToolsRaw::deserialize(d)? {
-            ToolsRaw::List(spec) => Self {
-                spec: Some(normalize_spec(&spec)),
-                ..Self::default()
-            },
-            ToolsRaw::Table(t) => Self {
-                spec: t.spec,
-                parallel: t.parallel,
-                defaults: t.defaults,
-            },
-        })
-    }
-}
-
-impl Serialize for ToolsConfig {
-    /// 一律写**表形态**（`spec` / `parallel` / `defaults`）：数组简写读进来已经折进 `spec`，
-    /// 落盘与子 agent 继承写的是同一份（形状只有一个）。
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-        let len = 1 + usize::from(self.spec.is_some()) + usize::from(!self.defaults.is_empty());
-        let mut map = s.serialize_map(Some(len))?;
-        if let Some(spec) = &self.spec {
-            map.serialize_entry("spec", spec)?;
-        }
-        map.serialize_entry("parallel", &self.parallel.unwrap_or(true))?;
-        if !self.defaults.is_empty() {
-            map.serialize_entry("defaults", &self.defaults)?;
-        }
-        map.end()
-    }
-}
-
-/// `tools.spec` 收两种写法：数组（`["core", "task"]`）或逗号串（`"core,task"`）。
+/// `expose.tools` 收两种写法：数组（`["core", "task"]`）或逗号串（`"core,task"`）。
 fn de_tool_spec<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -609,18 +570,12 @@ fn migrate_legacy_files(raw: &mut toml::Table) {
 ///   - 顶层 `parallel_tools` → `[tools] parallel`
 ///   - `[tools.<name>]`（每工具默认参数）→ `[tools] defaults.<name>`
 ///
-/// 在**反序列化之前**改 raw TOML：`tools` 现在是「保留键 `spec` / `parallel` / `defaults`，
+/// 在**反序列化之前**改 raw TOML：`tools` 现在是「保留键 `parallel` / `defaults`，
 /// 工具名住在 `defaults` 下」的表 —— 老写法 `[tools.bash]` 落到 serde 那儿就是个谁也不
 /// 认识的未知键（静默忽略），不搬就是把用户配的值丢掉。**新键优先**（两边都写就听新的）。
 fn migrate_legacy_tools(raw: &mut toml::Table) {
     let old_parallel = raw.remove("parallel_tools");
 
-    // `tools = ["core","task"]`（数组简写）先摊成表形态：接得住 `parallel`，也和下面同一条路
-    if let Some(toml::Value::Array(spec)) = raw.get("tools").cloned() {
-        let mut table = toml::map::Map::new();
-        table.insert("spec".to_string(), toml::Value::Array(spec));
-        raw.insert("tools".to_string(), toml::Value::Table(table));
-    }
     if old_parallel.is_some() && raw.get("tools").is_none() {
         raw.insert(
             "tools".to_string(),
@@ -656,7 +611,7 @@ fn migrate_legacy_tools(raw: &mut toml::Table) {
     }
 
     // ② `[tools.<name>]` → `tools.defaults.<name>`
-    const RESERVED: [&str; 3] = ["spec", "parallel", "defaults"];
+    const RESERVED: [&str; 2] = ["parallel", "defaults"];
     let legacy: Vec<String> = tools
         .keys()
         .filter(|key| !RESERVED.contains(&key.as_str()))
@@ -749,9 +704,9 @@ pub struct Config {
     pub max_retry_delay_seconds: f64,
     pub theme: String,
     pub follow_up: FollowUpMode,
-    pub commands: ExportConfig,
-    pub mcp: ExportConfig,
-    /// `[tools]` 段：装哪些工具（`spec`）+ 同批是否并行（`parallel`）+ 每工具默认参数（`defaults`）。
+    pub expose: Expose,
+    pub mcp: McpConfig,
+    /// 工具并发与默认参数。
     pub tools: ToolsConfig,
     /// `[python]`：解释器（现在只有 `exec` 用它）。
     pub python: PythonConfig,
@@ -830,7 +785,7 @@ impl Default for Config {
             theme: "catppuccin".to_string(),
             follow_up: FollowUpMode::default(),
             tools: ToolsConfig::default(),
-            commands: Default::default(),
+            expose: Default::default(),
             mcp: Default::default(),
             python: PythonConfig::default(),
             tui: TuiConfig::default(),
@@ -893,6 +848,15 @@ impl Config {
                 .map(Path::to_owned)
                 .or_else(|| project_root_at(cwd.as_deref()?, markers))
         })
+    }
+
+    /// SDK 按目标目录解析项目和数据根。
+    pub fn project(dir: &Path) -> Result<(Self, Storage), ConfigError> {
+        let (mut config, storage) = Self::discover(None, |markers| {
+            Some(project_root_at(dir, markers).unwrap_or_else(|| dir.to_owned()))
+        })?;
+        config.cwd = Some(dir.to_owned());
+        Ok((config, storage))
     }
 
     /// CLI 在项目外使用全局根，SDK 则默认以传入的目录作为工作区。
@@ -985,6 +949,16 @@ impl Config {
             // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`；`parallel_tools` /
             // `[tools.<name>]` → `[tools]`），否则会被静默忽略
             migrate_legacy_files(&mut raw);
+            if raw.contains_key("commands")
+                || raw
+                    .get("tools")
+                    .is_some_and(|v| v.is_array() || v.get("spec").is_some())
+            {
+                return Err(ConfigError::Parse(
+                    path.clone(),
+                    "请将工具和命令清单移至 [expose] 下的 tools 和 commands".into(),
+                ));
+            }
             migrate_legacy_tools(&mut raw);
             merge_tables(&mut merged, &raw);
         }
@@ -1237,14 +1211,7 @@ impl Config {
             V::Float(self.max_retry_delay_seconds),
         );
         put("theme", V::String(self.theme.clone()));
-        // `[tools]`：`spec`（没配就不写 = 默认集）/ `parallel` / `defaults`（空就不写，占版面）
         let mut tools = toml::map::Map::new();
-        if let Some(spec) = &self.tools.spec {
-            tools.insert(
-                "spec".to_string(),
-                V::Array(spec.iter().map(|t| V::String(t.clone())).collect()),
-            );
-        }
         tools.insert("parallel".to_string(), V::Boolean(self.parallel_tools()));
         if !self.tools.defaults.is_empty() {
             tools.insert(
@@ -1259,21 +1226,8 @@ impl Config {
             );
         }
         put("tools", V::Table(tools));
-        for (key, options) in [("commands", &self.commands), ("mcp", &self.mcp)] {
-            if let Some(spec) = &options.spec {
-                put(
-                    key,
-                    V::Table(
-                        [(
-                            "spec".to_owned(),
-                            V::Array(spec.iter().cloned().map(V::String).collect()),
-                        )]
-                        .into_iter()
-                        .collect(),
-                    ),
-                );
-            }
-        }
+        put("expose", V::try_from(&self.expose).expect("expose config"));
+        put("mcp", V::try_from(&self.mcp).expect("MCP export config"));
         let mut python = toml::map::Map::new();
         if let Some(interpreter) = &self.python.interpreter {
             python.insert("interpreter".to_string(), V::String(interpreter.clone()));
@@ -1345,7 +1299,9 @@ const CONFIG_KEY_ORDER: &[&str] = &[
     "files",
     "tui",
     "python",
+    "expose",
     "tools",
+    "mcp",
 ];
 
 /// 文件开头：`api_key` 不落地，就得在文件里说清楚它去哪儿了。
@@ -1418,7 +1374,7 @@ fn config_value(value: &toml::Value) -> Option<toml_edit::Value> {
         toml::Value::Array(items) => {
             let mut out = toml_edit::Array::new();
             for item in items {
-                out.push(config_value(item)?);
+                out.push(inline_value(item)?);
             }
             V::Array(out)
         }
@@ -2008,21 +1964,44 @@ lean = true
         assert!(!raw.contains_key("files"), "{raw:?}");
     }
 
-    /// `[tools]` 段：数组简写 / 表形态 / 逗号串三种写法都收，语义同一条；
-    /// 不写 = 默认集（`None`），`[]` = 一个都不装（`Some("")`）。
     #[test]
-    fn tools_section_takes_a_list_or_a_table() {
+    fn expose_roundtrips_inline_mcp_sources() {
+        let config: Config = toml::from_str(r#"
+[expose]
+tools = []
+commands = ["memory/search as find"]
+mcp = ["cu", { name = "test", command = "helper", args = ["mcp"] }, { name = "remote", url = "https://example.invalid/mcp", token_env = "MY_TOKEN" }]
+[mcp]
+spec = ["memory/*"]
+"#).unwrap();
+        let text = config.render();
+        assert!(text.contains("mcp = ["), "{text}");
+        assert!(!text.contains("[[expose.mcp]]"));
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.to_toml(), config.to_toml());
+        assert!(
+            toml::from_str::<Config>(
+                r#"[expose]
+mcp = [{name = "invalid", command = "app", url = "https://example.invalid"}]"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn expose_accepts_tools_as_list_or_string() {
         // ① 数组简写：只给清单
-        let list: Config = toml::from_str("tools = [\"core\", \"task\"]\n").unwrap();
-        assert_eq!(list.tools.spec_joined().as_deref(), Some("core,task"));
+        let list: Config = toml::from_str("[expose]\ntools = [\"core\", \"task\"]\n").unwrap();
+        assert_eq!(list.expose.spec().as_deref(), Some("core,task"));
         assert!(list.tools.defaults.is_empty());
         assert!(list.parallel_tools(), "`parallel` 没写 = 默认并发");
 
         // ② 表形态：清单 + 开关 + 每工具默认参数
         let table: Config = toml::from_str(
             r#"
+[expose]
+tools = ["core", "task"]
 [tools]
-spec = ["core", "task"]
 parallel = false
 
 [tools.defaults.bash]
@@ -2030,7 +2009,7 @@ _max_lines = 200
 "#,
         )
         .unwrap();
-        assert_eq!(table.tools.spec_joined().as_deref(), Some("core,task"));
+        assert_eq!(table.expose.spec().as_deref(), Some("core,task"));
         assert!(!table.parallel_tools());
         assert_eq!(
             table.tool_defaults()["bash"]["_max_lines"].as_integer(),
@@ -2038,14 +2017,14 @@ _max_lines = 200
         );
 
         // ③ `spec` 写逗号串也行（数组的等价写法，token 顺手 trim）
-        let joined: Config = toml::from_str("[tools]\nspec = \"core, task\"\n").unwrap();
-        assert_eq!(joined.tools.spec_joined().as_deref(), Some("core,task"));
+        let joined: Config = toml::from_str("[expose]\ntools = \"core, task\"\n").unwrap();
+        assert_eq!(joined.expose.spec().as_deref(), Some("core,task"));
 
         // ④ 不写 = 默认集；`[]` = 一个都不装（与 `--tools ""` 同一条路）
-        assert_eq!(Config::default().tools.spec, None);
-        assert_eq!(Config::default().tools.spec_joined(), None);
-        let none: Config = toml::from_str("tools = []\n").unwrap();
-        assert_eq!(none.tools.spec_joined().as_deref(), Some(""));
+        assert_eq!(Config::default().expose.tools, None);
+        assert_eq!(Config::default().expose.spec(), None);
+        let none: Config = toml::from_str("[expose]\ntools = []\n").unwrap();
+        assert_eq!(none.expose.spec().as_deref(), Some(""));
     }
 
     /// 老配置搬家：`[tools.<name>]` → `tools.defaults.<name>`、顶层 `parallel_tools` →
@@ -2079,14 +2058,6 @@ _max_lines = 200
             Some(9)
         );
 
-        // 数组简写 + 老的 `parallel_tools`：简写得先摊成表形态才接得住 `parallel`
-        let mut raw: toml::Table =
-            toml::from_str("tools = [\"core\"]\nparallel_tools = false\n").unwrap();
-        migrate_legacy_tools(&mut raw);
-        let c: Config = toml::Value::Table(raw).try_into().unwrap();
-        assert_eq!(c.tools.spec_joined().as_deref(), Some("core"));
-        assert!(!c.parallel_tools());
-
         // 一个老键都没写 → 什么都不动
         let mut raw: toml::Table = toml::from_str("model = \"x\"\n").unwrap();
         migrate_legacy_tools(&mut raw);
@@ -2111,11 +2082,11 @@ _max_lines = 200
         );
     }
 
-    /// `[tools]` 落盘：`defaults` 折成**行内表**（一行），`spec` 写数组；读回来还是同一份。
+    /// 工具参数保持行内表，工具清单保持数组。
     #[test]
     fn tools_defaults_render_inline_and_round_trip() {
         let c: Config = toml::from_str(
-            "[tools]\nspec = [\"core\", \"task\"]\nparallel = false\n\n[tools.defaults.bash]\n_max_lines = 200\n\n[tools.defaults.read]\n_max_image_bytes = 123\n",
+            "[expose]\ntools = [\"core\", \"task\"]\n[tools]\nparallel = false\n\n[tools.defaults.bash]\n_max_lines = 200\n\n[tools.defaults.read]\n_max_image_bytes = 123\n",
         )
         .unwrap();
         let text = c.render();
@@ -2125,7 +2096,7 @@ _max_lines = 200
             ),
             "defaults 该是一行行内表：\n{text}"
         );
-        assert!(text.contains("spec = [\"core\", \"task\"]"), "\n{text}");
+        assert!(text.contains("tools = [\"core\", \"task\"]"), "\n{text}");
         assert!(text.contains("parallel = false"), "\n{text}");
         assert!(!text.contains("[tools.defaults"), "别摊成分节：\n{text}");
 
@@ -2136,7 +2107,7 @@ _max_lines = 200
         );
 
         let back: Config = toml::from_str(&text).expect("默认配置要能读回");
-        assert_eq!(back.tools.spec, c.tools.spec);
+        assert_eq!(back.expose.tools, c.expose.tools);
         assert_eq!(back.parallel_tools(), c.parallel_tools());
         assert_eq!(back.tools.defaults, c.tools.defaults);
         assert_eq!(back.to_toml(), c.to_toml(), "排版不能改语义：\n{text}");

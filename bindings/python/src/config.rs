@@ -258,7 +258,7 @@ impl PyConfig {
             return Err(crate::pie_error("配置序列化失败"));
         };
         // Empty export tables are intentionally omitted from the TOML file.
-        for key in ["commands", "mcp"] {
+        for key in ["expose", "mcp"] {
             base.entry(key).or_insert_with(|| serde_json::json!({}));
         }
         for key in patch.keys() {

@@ -42,7 +42,7 @@ required-features = ["cli", "tui"]
 
 [features]
 default = ["cli", "tui"]
-cli = ["pie-cu/tool", "server", "pie-server/mcp", "dep:clap", "dep:serde_json", "dep:tokio", "dep:tracing-subscriber"]
+cli = ["pie-cu/tool", "server", "dep:clap", "dep:serde_json", "dep:tokio", "dep:tracing-subscriber"]
 server = ["dep:pie-server"]
 web = ["cli", "pie-server/web"]
 tui = ["dep:pie-tui"]

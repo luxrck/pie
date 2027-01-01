@@ -116,7 +116,7 @@ fn mcp_exports_only_selected_aliases() {
     let s = Sandbox::new("mcp-exports");
     fs::create_dir_all(&s.home).unwrap();
     let config = s.home.join("config.toml");
-    fs::write(&config, "[tools]\nspec = ['cu']\n").unwrap();
+    fs::write(&config, "[expose]\ntools = ['cu']\n").unwrap();
     assert!(Client::start(&s, &["mcp"]).list().is_empty());
     let mut all = Client::start(&s, &["mcp", "cu"]);
     assert_eq!(

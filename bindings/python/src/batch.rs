@@ -69,14 +69,17 @@ impl PyPie {
         })
     }
 
-    fn configured(mut inner: Pie) -> PyResult<Self> {
-        let tools = crate::tools::selected_tools(
-            inner.config.tools.spec_joined().as_deref(),
-            &inner.config,
-            &inner.storage,
-        )?;
-        inner.tools(tools).map_err(pie_error)?;
-        Ok(Self::wrap(inner))
+    fn configured(
+        config: pie::Config,
+        storage: pie::Storage,
+        attach: Attach<'_>,
+    ) -> PyResult<Self> {
+        let llm = pie::llm::LlmClient::new(&config).map_err(pie_error)?;
+        let tools = crate::tools::selected_tools(None, &config, &storage)?;
+        attach
+            .open(pie::Host::Inline, &config, &storage, llm, tools)
+            .map(Self::wrap)
+            .map_err(|e| pie_error(pie::Error::Args(e)))
     }
     pub(crate) fn wrap(inner: Pie) -> Self {
         inner.bus.runtime(crate::runtime().handle());
@@ -95,8 +98,7 @@ impl PyPie {
     #[pyo3(signature = (config=None))]
     fn new(config: Option<&crate::PyConfig>) -> PyResult<Self> {
         let (config, storage) = crate::PyConfig::resolve(config)?;
-        let inner = Pie::new(config, storage).map_err(pie_error)?;
-        Self::configured(inner)
+        Self::configured(config, storage, Attach::Temp)
     }
 
     #[cfg(feature = "asyncio")]
@@ -405,9 +407,9 @@ impl PyPie {
             Some(d) => Attach::Dir(std::path::Path::new(d)),
             None => Attach::Latest,
         };
-        Pie::open(cwd.as_path(), attach)
-            .map_err(pie_error)
-            .and_then(Self::configured)
+        let (config, storage) = pie::Config::project(&std::path::absolute(cwd)?)
+            .map_err(|e| pie_error(pie::Error::Args(e.to_string())))?;
+        Self::configured(config, storage, attach)
     }
 
     /// 换**这条会话的工作目录**（工具目录 + 提示词最深一层）；会话的家（workspace）**不动**。

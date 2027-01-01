@@ -182,13 +182,9 @@ impl Pie {
     /// 从目标目录发现项目，加载该项目的配置并使用相应的数据根。
     pub fn open(dir: &Path, attach: Attach<'_>) -> Result<Self> {
         let dir = std::path::absolute(dir)?;
-        let (mut config, storage) = Config::discover(None, |markers| {
-            Some(crate::storage::project_root_at(&dir, markers).unwrap_or_else(|| dir.clone()))
-        })
-        .map_err(|e| Error::Args(e.to_string()))?;
+        let (config, storage) = Config::project(&dir).map_err(|e| Error::Args(e.to_string()))?;
         let client = LlmClient::new(&config)?;
         let tools = configured_tools(&config)?;
-        config.cwd = Some(dir);
         attach
             .open(crate::Host::Inline, &config, &storage, client, tools)
             .map_err(Error::Args)
@@ -738,7 +734,7 @@ impl Pie {
     }
 }
 
-/// 配置里的**默认工具集**：内置那几件（带私有参数默认值）再按 `[tools] spec` 裁一刀。
+/// 配置里的**默认工具集**：内置那几件（带私有参数默认值）再按 `[expose] tools` 裁一刀。
 ///
 /// `spec` 不写 = 不裁（默认集 `read`/`edit`/`writ`/`bash`）；写了就按 `--tools` 的语法来
 /// （见 [`crate::tools::spec`]），`spec = []` = 一个都不装。
@@ -747,7 +743,8 @@ impl Pie {
 /// 在 `tool_defaults()` 里算好，裁的时候跟着 `defaults` 走。
 fn configured_tools(config: &Config) -> Result<Registry> {
     let registry = Registry::builtins(config.tool_defaults());
-    crate::tools::tools_from_spec(config.tools.spec_joined().as_deref(), registry)
+    crate::tools::tools_from_spec(config.expose.spec().as_deref(), registry)
+        .and_then(|r| crate::mcp::install(r, config))
         .map_err(Error::Args)
 }
 
@@ -1408,6 +1405,7 @@ mod tests {
     /// 拿 env 锁并**清掉 `PIE_HOME`**：`Storage::scope_dir` 里 `PIE_HOME` 优先，
     /// 不清掉的话 `ws` 就不决定落点了（用例也就验不到“ws 决定 scope”这件事）。
     struct WsEnv {
+        home: Option<std::ffi::OsString>,
         _g: std::sync::MutexGuard<'static, ()>,
         old: Option<std::ffi::OsString>,
     }
@@ -1417,12 +1415,21 @@ mod tests {
             let g = env_guard();
             let old = std::env::var_os("PIE_HOME");
             crate::config::unset_env("PIE_HOME");
-            Self { _g: g, old }
+            let home = std::env::var_os("HOME");
+            crate::config::set_env(
+                "HOME",
+                std::env::temp_dir().join(format!("pie-sdk-home-{}", std::process::id())),
+            );
+            Self { _g: g, old, home }
         }
     }
 
     impl Drop for WsEnv {
         fn drop(&mut self) {
+            match self.home.take() {
+                Some(v) => crate::config::set_env("HOME", v),
+                None => crate::config::unset_env("HOME"),
+            }
             match self.old.take() {
                 Some(v) => crate::config::set_env("PIE_HOME", v),
                 None => crate::config::unset_env("PIE_HOME"),
