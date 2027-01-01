@@ -134,6 +134,48 @@ test('streaming and sidebar refresh keep visible content in place', async (t) =>
   assert.equal(await page.locator('aside').evaluate((el) => el.getAnimations().length), 0);
 });
 
+test('iOS gives the toolbar back to HTML for sheets, drawer and accessibility', async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({
+    viewport: { width: 390, height: 810 }, hasTouch: true, userAgent: 'iPhone',
+  });
+  page.setDefaultTimeout(3000);
+  await page.addInitScript(() => {
+    window.__TAURI__ = { core: {
+      Channel: class {},
+      invoke: async (method, params) => {
+        if (method !== 'toolbar') return new Promise(() => {});
+        window.toolbarState = params;
+        return !!params.layout;
+      },
+    } };
+  });
+  await page.goto(require('node:url').pathToFileURL(path.resolve(__dirname, '../web/index.html')).href);
+  const native = async (visible) => {
+    await page.waitForFunction((visible) =>
+      !!window.toolbarState && !!window.toolbarState.layout === visible &&
+      document.body.classList.contains('native-toolbar') === visible, visible);
+    assert.equal(await page.isVisible('#sidebar'), !visible);
+    assert.equal(await page.isVisible('#new'), !visible);
+  };
+  await native(true);
+  assert.deepEqual(await page.evaluate(() => window.toolbarState.layout), [14, 9, 44]);
+  await page.evaluate(() => document.getElementById('sidebar').click());
+  await native(false);
+  await page.click('#sidebar');
+  await native(true);
+  await page.evaluate(() => panel('测试'));
+  await native(false);
+  await page.keyboard.press('Escape');
+  await native(true);
+  await page.emulateMedia({ contrast: 'more' });
+  await native(false);
+  await page.emulateMedia({ contrast: 'no-preference', colorScheme: 'dark' });
+  await native(true);
+  await page.waitForFunction(() => window.toolbarState.dark);
+});
+
 test('Mac dictation revises only the selection, never sends or overwrites another draft', async (t) => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
   t.after(() => browser.close());

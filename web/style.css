@@ -1894,6 +1894,7 @@ main header:has(#host:not([hidden])) {
     padding-top: env(safe-area-inset-top);
   }
   body:not(.windows) #toolbar {
+    padding-top: env(safe-area-inset-top);
     width: 100%;
     pointer-events: none;
     transition: width 210ms ease;
@@ -2067,6 +2068,9 @@ main header:has(#host:not([hidden])) {
     height: 44px;
     border-radius: 50%;
     color: var(--ink);
+  }
+  .ios.native-toolbar.fold #toolbar :is(#sidebar, #new) {
+    visibility: hidden;
   }
   .ios:not(.windows) #toolbar svg {
     width: 22px;

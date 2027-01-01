@@ -2503,6 +2503,48 @@ for (const b of document.querySelectorAll('.suggestions button')) {
 }
 fold(compact.matches);
 controls();
+if (desktop && devices.ios) {
+  const bar = $('toolbar');
+  const solid = matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more)');
+  let last, pending = Promise.resolve();
+  // UIKit buttons sit above the WebView. Give the entire surface back to HTML
+  // during drawer motion, dialogs and zoom, including the system accessibility fallback.
+  const layout = () => {
+    const show =
+      compact.matches &&
+      $('history').inert &&
+      !solid.matches &&
+      !document.querySelector('dialog[open]') &&
+      window.visualViewport?.scale === 1 &&
+      bar.offsetWidth === document.documentElement.clientWidth;
+    const rect = $('sidebar').getBoundingClientRect();
+    const params = {
+      layout: show ? [rect.left, rect.top, rect.width] : null,
+      dark: document.documentElement.classList.contains('dark'),
+      enabled: !$('new').disabled,
+    };
+    const key = JSON.stringify([params, show && bar.offsetWidth]);
+    if (last === key) return;
+    last = key;
+    if (!show) document.body.classList.remove('native-toolbar');
+    // Serialize changes so a late native response can't cover a newly opened sheet.
+    pending = pending.then(async () => {
+      if (last !== key) return;
+      const active = await desktop.invoke('toolbar', params).catch(() => false);
+      if (last === key) document.body.classList.toggle('native-toolbar', active === true);
+    });
+  };
+  const changes = new MutationObserver(layout);
+  for (const dialog of document.querySelectorAll('dialog'))
+    changes.observe(dialog, { attributeFilter: ['open'] });
+  changes.observe($('history'), { attributeFilter: ['inert'] });
+  changes.observe($('new'), { attributeFilter: ['disabled'] });
+  changes.observe(document.documentElement, { attributeFilter: ['class'] });
+  new ResizeObserver(layout).observe(bar, { box: 'border-box' });
+  solid.addEventListener('change', layout);
+  window.visualViewport?.addEventListener('resize', layout);
+  layout();
+}
 connect().catch((e) => {
   connection = '连接失败';
   controls();
