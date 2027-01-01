@@ -74,7 +74,7 @@ pie/
 │       ├── theme.rs      # 语义色板 / 图标 / spinner 帧
 │       └── clipboard.rs  # 读剪贴板图片 + 写剪贴板（长活 Copier）
 ├── crates/server/    # pie-server，stdio JSON-RPC 和可选的 HTTP / WebSocket
-├── crates/app/       # pie-app，Tauri 桌面程序
+├── crates/app/       # pie-app，Tauri 桌面与移动宿主，系统能力按平台分目录
 ├── crates/cu/        # pie-cu，库 pie_cu 和同名命令行程序
 ├── web/              # 浏览器与桌面共用页面
 ├── prompts/          # 内置提示词正文（**小写文件名**，`include_str!` 编译期嵌入）

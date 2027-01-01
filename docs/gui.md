@@ -8,8 +8,17 @@
 ```
 
 [前端](../web/index.html) 由桌面端、移动端和浏览器共用。Framework7 Core 负责弹出菜单、窄屏推拉侧栏、手机设备抽屉、长按和拖动排序。组件随应用离线分发，常规构建无需 Node.js。
-[桌面宿主](../crates/app/src/main.rs) 管理窗口、原生目录选择和子进程，页面通过 Tauri Channel 收取事件。模型配置、工具、
+[桌面宿主](../crates/app/src/desktop.rs) 管理窗口、目录选择和子进程，[移动宿主](../crates/app/src/mobile.rs) 启动进程内服务。页面通过 Tauri Channel 收取事件。模型配置、工具、
 历史和租约均由 [Server](rpc.md) 管理。常规 `cargo build` 不构建 Tauri，也不开网络监听。
+
+[pie-app 后端](../crates/app/src/lib.rs) 按目标系统编译原生能力。桌面和移动宿主各自只注册一次 Tauri 命令，共用逻辑留在宿主。新增系统 API、原生回调和绑定放到对应系统目录。
+
+| 目录 | 职责 |
+| --- | --- |
+| [macos](../crates/app/src/macos/) | 听写、录音生命周期、Dive 浮窗激活策略 |
+| [windows](../crates/app/src/windows/) | 后台启动子进程、在聚焦的 Dive 窗口触发系统听写 |
+| [ios](../crates/app/src/ios/) | 文档目录、WebView、键盘、状态栏、扫码与配对码输入 |
+| [android](../crates/app/src/android/) | 应用数据目录与工作区路径 |
 
 macOS 悬浮输入框与电脑操作的独立提案见 [Pie Dive 设计草案](dive.md)。
 

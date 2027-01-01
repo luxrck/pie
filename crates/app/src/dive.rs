@@ -1,8 +1,7 @@
-use super::Args;
+use crate::desktop::{self, Args};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
     process::{ChildStdin, Command, Stdio},
     sync::{Arc, Mutex},
 };
@@ -42,8 +41,6 @@ fn placement(monitor: &tauri::Monitor, height: f64) -> (f64, f64, f64) {
 const HEIGHT: f64 = 68.;
 
 pub fn window(app: &mut tauri::App) -> tauri::Result<()> {
-    #[cfg(target_os = "macos")]
-    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     let mut builder = WebviewWindowBuilder::new(app, "dive", WebviewUrl::App("dive.html".into()))
         .title("Pie Dive")
         .decorations(false)
@@ -93,30 +90,10 @@ pub fn stop(panel: State<'_, Panel>) {
 }
 
 fn command(args: &Args) -> Result<Command, String> {
-    let name = format!("pie-dive{}", std::env::consts::EXE_SUFFIX);
-    let path = if let Some(path) = std::env::var_os("PIE_DIVE_BIN") {
-        PathBuf::from(path)
-    } else {
-        let sibling = std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .with_file_name(&name);
-        if sibling.is_file() {
-            sibling
-        } else {
-            name.into()
-        }
-    };
-    let mut cmd = Command::new(path);
+    let mut cmd = desktop::command("pie-dive", "PIE_DIVE_BIN")?;
     cmd.args(&args.options)
         .env("PIE_DIVE_PANEL_PID", std::process::id().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     Ok(cmd)
 }
 
@@ -185,40 +162,6 @@ pub fn submit(
         let _ = events.send(result);
     });
     Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-#[tauri::command]
-pub fn dictate(window: WebviewWindow) -> Result<(), String> {
-    if window.label() != "dive" || !window.is_focused().unwrap_or(false) {
-        return Err("请先聚焦 Dive 输入框".into());
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        // System voice typing writes into the focused text field and owns the microphone.
-        let keys = [
-            (VK_LWIN, 0),
-            (VK_H, 0),
-            (VK_H, KEYEVENTF_KEYUP),
-            (VK_LWIN, KEYEVENTF_KEYUP),
-        ]
-        .map(|(key, flags)| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: key,
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        });
-        // SAFETY: all four keyboard records are initialized and live until SendInput returns.
-        if unsafe { SendInput(4, keys.as_ptr(), size_of::<INPUT>() as i32) } == 4 {
-            return Ok(());
-        }
-    }
-    Err("无法启动系统听写，请使用系统语音输入快捷键".into())
 }
 
 #[cfg(test)]
