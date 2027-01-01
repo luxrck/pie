@@ -101,32 +101,12 @@
   user-select: none;
   -webkit-touch-callout: none;
 }
-.mobile #panel.session-menu {
-  width: min(228px, 80vw);
-}
 .mobile .session #rename {
   height: 36px;
   font-size: 16px;
   -webkit-user-select: text;
   user-select: text;
   -webkit-touch-callout: default;
-}
-.mobile #panel.session-menu button {
-  justify-content: space-between;
-  padding: 0 14px;
-  font-size: 16px;
-  min-height: 44px;
-  color: var(--ink);
-}
-.mobile #panel.session-menu button:has(.trash) {
-  color: light-dark(#d92723, #ff635b);
-  border-top: 1px solid var(--divider);
-}
-.mobile #panel.session-menu button:disabled {
-  opacity: 0.45;
-}
-.mobile #panel.session-menu svg {
-  color: inherit;
 }
 #sessions::-webkit-scrollbar {
   display: none;
@@ -2287,6 +2267,7 @@ dialog.popover {
 /* Mobile. Only the controls float over the conversation. Text stays on the page. */
 @media (max-width: 740px) {
   body.mobile {
+    --drawer-width: min(82.5vw, 348px);
     --titlebar-height: calc(62px + env(safe-area-inset-top));
     --safe-bottom: max(12px, env(safe-area-inset-bottom));
     --overlap: calc(var(--dock-height, 110px) + var(--safe-bottom));
@@ -2493,7 +2474,7 @@ dialog.popover {
     background: #0003;
   }
   .mobile .session {
-    height: 46px;
+    height: 48px;
     border-radius: 16px;
   }
   .mobile .session button:first-child {
@@ -2600,6 +2581,123 @@ dialog.popover {
       backdrop-filter: none;
       background: var(--canvas);
     }
+  }
+}
+
+/* The dialog lifts the title above the dimmed drawer without moving the list. */
+.mobile:has(#panel.session-menu[open]) .session.lifted {
+  visibility: hidden;
+}
+.mobile #panel.session-menu {
+  position: fixed;
+  inset: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  width: 100%;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  overflow: hidden;
+}
+.mobile #panel.session-menu::backdrop {
+  background: light-dark(#0004, #0007);
+}
+.mobile #panel.session-menu::before,
+.mobile #panel.session-menu #details {
+  position: absolute;
+  left: 16px;
+  overflow: hidden;
+  transition: transform 260ms cubic-bezier(.21, .88, .32, 1.09), opacity 140ms;
+}
+.mobile #panel.session-menu::before {
+  content: attr(aria-label);
+  top: var(--row-top);
+  width: min(var(--row-width), 100% - 24px);
+  line-height: var(--row-height);
+  box-sizing: border-box;
+  padding: 0 14px;
+  font-size: 17px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  background: light-dark(white, #29292b);
+  border-radius: 18px;
+  box-shadow: 0 8px 28px #0003, inset 0 1px #ffffff0a;
+}
+.mobile #panel.session-menu #details {
+  bottom: calc(100% - var(--row-top) + 16px);
+  width: min(255px, 100% - 32px);
+  max-height: var(--menu-room);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 9px 0;
+  gap: 0;
+  border-radius: 30px;
+  background: light-dark(#fffffff2, #28282aee);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+  box-shadow: inset 0 1px 1px #ffffff29, 0 12px 35px #0003;
+  transform-origin: 28% bottom;
+}
+.mobile #panel.session-menu.below #details {
+  top: calc(var(--row-top) + var(--row-height) + 16px);
+  bottom: auto;
+  transform-origin: 28% top;
+}
+.mobile #panel.session-menu #details button {
+  gap: 15px;
+  padding: 0 16px 0 31px;
+  min-height: 44px;
+  font-size: 17px;
+  color: var(--ink);
+}
+.mobile #panel.session-menu #details button:active {
+  background: var(--divider);
+}
+.mobile #panel.session-menu #details button:has(.trash) {
+  color: light-dark(#d92723, #ff595f);
+}
+.mobile #panel.session-menu button:disabled {
+  opacity: 0.45;
+}
+.mobile #panel.session-menu svg {
+  width: 19px;
+  height: 19px;
+  color: inherit;
+}
+.mobile #panel.session-menu .pin {
+  transform: rotate(42deg);
+}
+.mobile #panel.session-menu:not(.shown)::backdrop {
+  background: transparent;
+}
+.mobile #panel.session-menu:not(.shown)::before {
+  transform: translateX(-7px) scale(.96);
+  opacity: 0;
+}
+.mobile #panel.session-menu:not(.shown) #details {
+  transform: scale(.87);
+  opacity: 0;
+  transition-duration: 150ms;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mobile #panel.session-menu::backdrop {
+    transition: background-color 160ms;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mobile #panel.session-menu::before {
+    transition: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .mobile #panel.session-menu #details {
+    background: var(--canvas);
+    backdrop-filter: none;
   }
 }
 

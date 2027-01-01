@@ -40,6 +40,7 @@ const paths = {
   sidebarClosed: 'M6 4H18Q21 4 21 7V17Q21 20 18 20H6Q3 20 3 17V7Q3 4 6 4ZM8 8V16',
   fork: 'M8 5A2.5 2.5 0 1 1 3 5A2.5 2.5 0 1 1 8 5ZM21 5A2.5 2.5 0 1 1 16 5A2.5 2.5 0 1 1 21 5ZM14.5 19A2.5 2.5 0 1 1 9.5 19A2.5 2.5 0 1 1 14.5 19ZM5.5 7.5V9Q5.5 12 8.5 12H15.5Q18.5 12 18.5 9V7.5M12 12V16.5',
   write: 'M11 4H5Q3 4 3 6V19Q3 21 5 21H18Q20 21 20 19V12M11 15L8 16L9 13L19 3Q21 1 22 4Z',
+  pencil: 'M14 5L19 10M4 15L16 3Q18 1 20 3L21 4Q23 6 21 8L9 20L3 21ZM14 21H21',
   search: 'M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10M15 15L21 21',
   folder: 'M2 6Q2 4 4 4H9L11.5 6.5H20Q22 6.5 22 8V18Q22 20 20 20H4Q2 20 2 18ZM2 9H22',
   down: 'M5 9L12 16L19 9',
@@ -627,8 +628,8 @@ document.addEventListener('pointerdown', () => clearTimeout(selectionTimer), tru
 function sidebar(animate = false) {
   const nav = $('sessions');
   const query = $('filter').value.trim().toLowerCase();
-  // Defer background updates until the inline editor has released its row.
-  sidebarPending = nav.contains($('rename'));
+  // Keep the menu anchor and inline editor attached during background updates.
+  sidebarPending = nav.contains($('rename')) || p.matches('.session-menu[open]');
   if (sidebarPending) return;
   const old = new Map();
   if (animate && !matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -702,9 +703,9 @@ function sidebar(animate = false) {
     ];
     row.append(b);
     if (devices.mobile) {
-      const edit = iconButton('write', '重命名', () => rename(id, b));
+      const edit = iconButton('pencil', '重命名', () => rename(id, b));
       edit.disabled = busy;
-      actions.splice(1, 0, edit);
+      actions.unshift(edit);
       row.toggleAttribute('data-pinned', !!entry.pinned);
       b.removeAttribute('title');
       b.ondblclick = null;
@@ -712,18 +713,7 @@ function sidebar(animate = false) {
       b.oncontextmenu = (e) => {
         e.preventDefault();
         if (p.open || !b.isConnected || nav.closest('[inert]')) return;
-        const box = panel(title, b);
-        p.classList.add('session-menu');
-        for (const item of actions) {
-          const option = button(item.title, () => {
-            p.close();
-            item.click();
-          });
-          option.disabled = item.disabled;
-          option.append(item.firstElementChild.cloneNode(true));
-          box.append(option);
-        }
-        placeMenu(b);
+        sessionMenu(row, title, actions);
       };
     } else row.append(...actions);
     content.append(row);
@@ -741,6 +731,37 @@ function sidebar(animate = false) {
         });
     }
   updateSideThumb();
+}
+function sessionMenu(row, title, actions) {
+  const rect = row.getBoundingClientRect();
+  const box = panel(title, row);
+  p.classList.add('session-menu');
+  for (const item of actions) {
+    const option = button(item.title, () => {
+      p.close();
+      item.click();
+    });
+    option.disabled = item.disabled;
+    option.prepend(item.firstElementChild.cloneNode(true));
+    box.append(option);
+  }
+  // Measure inside the safe area. Leave the row in place and scroll only
+  // the actions if neither side can fit them all (e.g. landscape).
+  const bounds = p.getBoundingClientRect();
+  const top = Math.max(0, Math.min(rect.top - bounds.top, bounds.height - rect.height));
+  const bottom = bounds.height - top - rect.height;
+  const below = top < box.scrollHeight + 16 && bottom > top;
+  p.style.setProperty('--row-top', top + 'px');
+  p.style.setProperty('--row-height', rect.height + 'px');
+  p.style.setProperty('--row-width', rect.width + 16 + 'px');
+  p.classList.toggle('below', below);
+  p.style.setProperty('--menu-room', Math.max(0, (below ? bottom : top) - 16) + 'px');
+  row.classList.add('lifted');
+  p.classList.add('shown');
+  p.addEventListener('close', () => {
+    row.classList.remove('lifted');
+    if (sidebarPending) sidebar();
+  }, { once: true });
 }
 async function sync(s) {
   const state = await rpc('session/state', { session_id: s.session_id, include_history: true });
@@ -1881,8 +1902,6 @@ function placeMenu(anchor, el = $('panel')) {
   el.style.maxHeight = Math.min(innerHeight * 0.8, Math.max(innerHeight - rect.bottom, rect.top) - 14) + 'px';
   const popover = ui.popover.create({
     el, targetEl: anchor, backdrop: false, closeByOutsideClick: false,
-    verticalPosition: el.classList.contains('session-menu') && rect.bottom + el.offsetHeight + 14 < innerHeight
-      ? 'bottom' : 'auto',
     animate: !motion.matches && !document.body.classList.contains('windows'),
   });
   popover.open();
@@ -2095,6 +2114,14 @@ $('device-menu').onclick = (e) => {
 p.querySelector('button').onclick = devices.dismiss;
 p.onclick = (e) => {
   if (e.target !== p) return;
+  if (p.classList.contains('session-menu')) {
+    p.classList.remove('shown');
+    const fades = $('details').getAnimations().map(a => a.finished);
+    Promise.allSettled(fades).then(() => {
+      if (p.matches('.session-menu:not(.shown)')) p.close();
+    });
+    return;
+  }
   const rect = p.getBoundingClientRect();
   if (
     e.clientX < rect.left ||

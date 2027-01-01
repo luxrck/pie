@@ -227,6 +227,40 @@ test('Framework7 keeps the mobile toolbar fixed while the keyboard and push pane
   await page.emulateMedia({ contrast: 'no-preference', colorScheme: 'dark' });
   assert.deepEqual(await toolbar(), initial);
   await page.waitForFunction(() => document.documentElement.classList.contains('dark'));
+  // A lifted session stays in its slot, even when the list refreshes underneath it.
+  await page.evaluate(() => {
+    sessions = Array.from({ length: 10 }, (_, i) => ({
+      session_id: String(i), title: '会话 ' + i, mtime: Date.now() / 1000,
+    }));
+    sidebar();
+  });
+  await page.tap('#sidebar');
+  await page.waitForFunction(() => ui.panel.allowOpen && sidebarPanel.opened);
+  for (const index of [6, 0]) {
+    const item = page.locator('.session').nth(index);
+    const rect = await item.boundingBox();
+    await item.locator('button').click({ button: 'right' });
+    await page.waitForSelector('#panel.session-menu.shown');
+    await page.evaluate(() => Promise.all($('details').getAnimations().map(a => a.finished)));
+    const menu = await page.locator('#details').boundingBox();
+    const title = await page.evaluate(() => {
+      const style = getComputedStyle(p, '::before');
+      return { y: parseFloat(style.top), x: parseFloat(style.left), text: p.getAttribute('aria-label') };
+    });
+    assert.equal(title.text, '会话 ' + index);
+    assert.equal(title.y, rect.y);
+    assert.equal(title.x, menu.x);
+    assert.ok(index ? menu.y + menu.height < rect.y : menu.y > rect.y + rect.height);
+    await page.evaluate(() => sidebar());
+    assert.ok(await item.isHidden());
+    await page.touchscreen.tap(365, 460);
+    await item.waitFor();
+    assert.deepEqual(await item.boundingBox(), rect);
+    assert.ok(await page.isHidden('#panel'));
+    assert.ok(await page.isVisible('#history:not([inert])'));
+  }
+  await page.tap('#sidebar');
+  await page.waitForFunction(() => ui.panel.allowOpen && !sidebarPanel.opened);
   // Rotate during a push transition, then reuse the same sidebar on portrait.
   await page.tap('#sidebar');
   await page.waitForSelector('#history.panel-in');
@@ -1156,7 +1190,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   });
   await phone.waitForSelector('#panel.session-menu[open]');
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  assert.deepEqual(await phone.locator('#details button').allTextContents(), ['置顶', '重命名', '派生新会话', '删除']);
+  assert.deepEqual(await phone.locator('#details button').allTextContents(), ['重命名', '置顶', '派生新会话', '删除']);
   assert.equal(await phone.evaluate(() => String(getSelection())), '');
   assert.equal(await first.locator('span').first().evaluate(el => getComputedStyle(el).userSelect), 'none');
   assert.ok(await phone.locator('#history:not([inert])').isVisible());
