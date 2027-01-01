@@ -205,7 +205,7 @@ session key 手工隔离 —— 每加一个状态就得记得加一层 key。�
 
 ### 5.0 落地分两档：**先 tool facet 的 JSON 边界，再类型化面**
 
-✅ **已落地（2026-12，step 4 的一半）**：`crates/core/src/wasm.rs` + `wit/pie-v1.wit`。
+✅ **已落地（2026-12，step 4 的一半）**：`crates/core/src/wasm.rs` + `wit/v1/pie.wit`。
 
 ```wit
 world tool { export manifest: func() -> string; export run: func(input: string) -> string; }
@@ -222,7 +222,7 @@ world tool { export manifest: func() -> string; export run: func(input: string) 
 - 真需要类型化的是**扩展**那一档（下表：`session` / `ui` / 事件回调），它们走 host imports +
   `resource`，那部分再用 `bindgen!` —— 等下面这张表真的开始接的时候。
 
-✅ **4b-1 也落地了（2026-12）**：`wit/pie-v1.wit` 现在带 **4 个 sync host import**：
+✅ **4b-1 也落地了（2026-12）**：`wit/v1/pie.wit` 现在带 **4 个 sync host import**：
 
 ```wit
 interface host {

@@ -300,7 +300,7 @@
 - **plugin 重构**（设计已定、**在落地中**）：`docs/tool-contract.md`（bin tool）+ `docs/wasm-extension.md`
   （wasm 扩展）。✅ 已完成：① `ToolCtx → Ctx`（110 处）+ `SessionView` / `actions` 字段；
   ② `Pie::cancelled()` → `is_cancelled()`（含 Python 绑定）；③ `Plugin` → `ToolDef`、`Registry.tools`；
-  ④ `src/wasm.rs` + `wit/pie-v1.wit`（tool facet，JSON 串边界，`wasm` feature 默认不开）；
+  ④ `src/wasm.rs` + `wit/v1/pie.wit`（tool facet，JSON 串边界，`wasm` feature 默认不开）；
   ⑤ **删掉 `pyplugin` / `shplugin`**、`exec` 变基础能力（2026-12-09：不再有 feature 门）、Registry 的 `extensions` /
   `actions` 路由表一起删；
   ⑥ **wasm 端到端跑通**：`wasmtime-wasi` 挂上（`wasm32-wasip2` 的 guest 必须有）、`bindgen!` +

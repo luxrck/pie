@@ -31,8 +31,8 @@
 //! ```
 
 mod bindings {
-    // WIT 是仓库根的那份（`wit/pie-v1.wit`）：**唯一事实来源**，别复制一份进来。
-    wit_bindgen::generate!({ path: "../../wit", world: "tool" });
+    // WIT 是仓库根的那份（`wit/v1/pie.wit`）：**唯一事实来源**，别复制一份进来。
+    wit_bindgen::generate!({ path: "../../wit/v1", world: "tool" });
 }
 
 use bindings::pie::ext::host;
