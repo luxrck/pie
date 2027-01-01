@@ -52,6 +52,14 @@ cargo build -p pie-app --lib --target aarch64-apple-ios
 
 访问 Mac 上的会话无需在手机上配置模型。手机也可以托管本地会话，使用「文件」中 Pie 文档目录下的 `config.toml`，启动时加载。手机本地没有桌面 shell 工具。会话日志和设备身份文件放在应用私有目录。
 
+### Mac 和 iPhone 共享配置
+
+两端使用同一 iCloud 账号并开启 iCloud 云盘。在设备菜单点「共享配置」，通过系统选择器选中同一文件夹。先在一端点「写入本机设置」，另一端等 `pie-settings.toml` 下载后重启 Pie。更新共享文件需要手动点「用本机设置覆盖共享配置」。停止共享只取消本机的关联，保留原文件。
+
+共享文件只含 `model`、`reasoning_effort`、`follow_up`。写入时取本机当前会话的设置，查看远程会话时取本机启动默认值。启动时用共享设置覆盖本机对应的默认值，文件不可读时沿用本机配置。服务地址、API 密钥、工具、配对身份和会话不在共享范围内。这个选项不影响单独运行的 CLI 和 TUI。
+
+使用专属容器需要具备 iCloud Documents 权限的 Apple 开发团队。为两个 App ID 启用同一个 iCloud 容器，用 [Pie.entitlements](../crates/app/Pie.entitlements) 作为签名模板，替换成已注册的容器标识并更新描述文件。将目标容器设为两端的第一个容器，构建 Rust 时设置 `PIE_ICLOUD_CONTAINER=1`，然后分别用对应描述文件和权限签名打包。在设备菜单的「共享配置」中选择「使用 Pie 的 iCloud 容器」。普通 `make install` 和免费个人签名使用系统文件夹选择器。
+
 ## 浏览器启动
 
 ```sh

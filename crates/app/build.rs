@@ -12,5 +12,21 @@ fn main() {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }
+    #[cfg(target_os = "macos")]
+    if matches!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("macos" | "ios")
+    ) {
+        println!("cargo:rerun-if-changed=src/cloud.m");
+        println!("cargo:rerun-if-env-changed=PIE_ICLOUD_CONTAINER");
+        cc::Build::new()
+            .file("src/cloud.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("pie_cloud");
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+            println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
+        }
+    }
     tauri_build::build()
 }

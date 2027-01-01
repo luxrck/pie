@@ -21,7 +21,11 @@ async fn connect(
     #[cfg(target_os = "android")]
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
-    let (tx, mut rx) = pie_server::mobile(root, workspace)?;
+    #[cfg(target_os = "ios")]
+    let settings = crate::cloud::load().await;
+    #[cfg(not(target_os = "ios"))]
+    let settings = None;
+    let (tx, mut rx) = pie_server::mobile(root, workspace, settings)?;
     server.0.lock().unwrap().replace(tx);
     tauri::async_runtime::spawn(async move {
         while let Some(line) = rx.recv().await {
@@ -51,9 +55,11 @@ pub fn run() {
     // Tauri creates its HTTP client before the first Pie session.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    tauri::Builder::default()
-        .manage(Server::default())
-        .invoke_handler(tauri::generate_handler![connect, send])
-        .run(tauri::generate_context!())
-        .expect("启动 Pie");
+    let builder = tauri::Builder::default().manage(Server::default());
+    #[cfg(target_os = "ios")]
+    let builder =
+        builder.invoke_handler(tauri::generate_handler![connect, send, crate::cloud::cloud]);
+    #[cfg(not(target_os = "ios"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![connect, send]);
+    builder.run(tauri::generate_context!()).expect("启动 Pie");
 }

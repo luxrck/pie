@@ -170,10 +170,74 @@ const devices = (() => {
       box.append(node('hr'), link(popup ? '添加设备…' : '添加设备', 'plus', pair));
       if (!manage)
         box.append(link(popup ? '管理设备…' : '管理设备', 'settings', () => menuFor(null, true)));
+      if (!manage && (ios || document.body.classList.contains('mac')))
+        box.append(link('共享配置', 'cloud', shared));
       if (popup) placeMenu(anchor);
     };
     chooser();
   }
+  function shared() {
+    const box = sheet('共享配置');
+    const local = (!selected && current) || initialized.get('').defaults;
+    const settings = {
+      model: local.model,
+      reasoning_effort: local.thinking || 'none',
+      follow_up: local.follow_up || 'steer',
+    };
+    const describe = (value) =>
+      value.model +
+      ' · ' +
+      effortLabel(value.reasoning_effort) +
+      ' · ' +
+      (value.follow_up === 'steer' ? '引导' : '排队');
+    async function apply(action) {
+      const payload = { action, settings: action === 'save' ? settings : null };
+      box.inert = true;
+      try {
+        const data = await desktop.invoke('cloud', payload);
+        if (!box.isConnected || !p.open || data.cancelled) return;
+        if (action === 'save' && !data.error) return await apply('read');
+        box.replaceChildren(
+          node(
+            'p',
+            '两端选择 iCloud 云盘中的同一文件夹。启动时读取默认模型、思考强度和后续消息方式。密钥和服务地址保留在本机。',
+          ),
+        );
+        if (data.folder) {
+          box.append(
+            node(
+              'strong',
+              (data.container ? 'iCloud · Pie' : data.folder) + ' / pie-settings.toml',
+            ),
+          );
+          if (data.settings) box.append(node('p', describe(data.settings)));
+          if (!data.error) {
+            const form = node('form');
+            box.append(node('small', '本机 · ' + describe(settings)), form);
+            submitForm(form, data.settings ? '用本机设置覆盖共享配置' : '写入本机设置', () =>
+              apply('save'),
+            );
+          }
+        }
+        if (data.error) error(box, data.error);
+        if (data.native && !data.container)
+          box.append(link('使用 Pie 的 iCloud 容器', 'cloud', () => apply('container')));
+        box.append(
+          link(data.folder ? '更换文件夹' : '选择共享文件夹', 'folder', () => apply('folder')),
+        );
+        if (data.folder || data.error) {
+          box.append(link('停止共享，保留文件', 'close', () => apply('off')));
+          box.append(node('small', '重启 Pie 后生效。现有会话保持原设置。'));
+        }
+      } catch (e) {
+        error(box, e);
+      } finally {
+        box.inert = false;
+      }
+    }
+    return apply('read');
+  }
+
   function remove(d) {
     const box = sheet('移除 ' + d.name + '？');
     box.append(
@@ -492,6 +556,7 @@ const devices = (() => {
   }
   async function setup() {
     Object.assign(paths, {
+      cloud: 'M7 18H18A4 4 0 0 0 18 10A6 6 0 0 0 6 10A4 4 0 0 0 7 18Z',
       laptop: 'M5 5H19V16H5ZM2 19H22',
       phone: 'M7 2H17Q19 2 19 4V20Q19 22 17 22H7Q5 22 5 20V4Q5 2 7 2ZM11 19H13',
       both: 'M7 9L12 4L17 9M7 15L12 20L17 15',

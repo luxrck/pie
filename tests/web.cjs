@@ -762,6 +762,12 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
           invoke: async (method, args) => {
             if (method === 'connect') window.events = args.events;
             else if (method === 'send') await window.writeRpc(args.message);
+            else if (method === 'cloud') {
+              if (args.action === 'folder') window.shared = { folder: 'Pie' };
+              if (args.action === 'save') window.shared.settings = args.settings;
+              if (args.action === 'off') window.shared = {};
+              return window.shared || {};
+            }
           },
         },
       };
@@ -800,6 +806,16 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.emulateMedia({ contrast: 'more' });
   assert.equal(await backdrop(), 'none');
   await phone.emulateMedia({ contrast: 'no-preference' });
+  await phone.click('#host');
+  await phone.getByText('共享配置', { exact: true }).click();
+  await phone.getByText('选择共享文件夹').click();
+  await phone.getByText('写入本机设置').click();
+  await phone.getByText('用本机设置覆盖共享配置').waitFor();
+  assert.deepEqual(await phone.evaluate(() => Object.keys(window.shared.settings).sort()),
+    ['follow_up', 'model', 'reasoning_effort']);
+  await phone.getByText('停止共享，保留文件').click();
+  await phone.getByText('选择共享文件夹').waitFor();
+  await phone.keyboard.press('Escape');
   await mac.click('#new');
   await mac.waitForSelector('.session');
   await mac.fill('#input', 'Mac draft');

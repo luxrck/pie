@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(target_os = "macos")]
-use pie_app_lib::dictation;
+use pie_app_lib::{cloud, dictation};
 mod dive;
 
 use clap::Parser;
@@ -63,16 +63,23 @@ fn executable() -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn connect(
+async fn connect(
     server: State<'_, Server>,
     args: State<'_, Args>,
     events: Channel<Value>,
 ) -> Result<(), String> {
+    let mut cmd = args.server_command(executable()?);
+    #[cfg(target_os = "macos")]
+    {
+        cmd.env_remove("PIE_APP_SETTINGS");
+        if let Some(settings) = cloud::load().await {
+            cmd.env("PIE_APP_SETTINGS", settings.to_string());
+        }
+    }
     let mut slot = server.0.lock().map_err(|e| e.to_string())?;
     // A webview reload gets a fresh channel and closes the previous child's stdin.
     slot.take();
-    let mut child = args
-        .server_command(executable()?)
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -148,6 +155,7 @@ fn main() {
             connect,
             send,
             choose_directory,
+            cloud::cloud,
             dictation::dictation_start,
             dictation::dictation_stop,
             dive::submit,
