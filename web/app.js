@@ -108,10 +108,27 @@ $('theme').onclick = () => {
 };
 systemDark.onchange = applyTheme;
 applyTheme();
+if (devices.mobile) {
+  document.body.classList.add('mobile');
+  $('new').before($('theme'));
+  // A long press can synthesize a second tap on the newly opened backdrop.
+  $('sessions').addEventListener('touchend', (e) => {
+    if (e.cancelable && p.open && p.classList.contains('session-menu')) e.preventDefault();
+  }, { passive: false });
+}
 if (devices.ios) {
   document.body.classList.add('ios');
+  $('search').hidden = true;
+  $('history-filter').hidden = false;
+  const title = node('span', $('title').textContent);
+  title.id = 'title';
+  $('title').replaceWith(title);
+  // The whole composer surface is a touch target, including the space below
+  // the text. Leave the native textarea's own selection gestures alone.
+  $('composer').addEventListener('click', (e) => {
+    if (!e.target.closest('button, input, textarea, a, #files')) $('input').focus({ preventScroll: true });
+  });
   paths.sidebarClosed = 'M3 7H21M3 15H15';
-  $('new').replaceChildren(icon('write'));
   const viewport = window.visualViewport;
   let fitting = false;
   const fit = () => {
@@ -578,6 +595,7 @@ let selectionTimer,
 document.addEventListener('pointerdown', () => clearTimeout(selectionTimer), true);
 function sidebar(animate = false) {
   const nav = $('sessions');
+  const query = $('filter').value.trim().toLowerCase();
   // Defer background updates until the inline editor has released its row.
   sidebarPending = nav.contains($('rename'));
   if (sidebarPending) return;
@@ -597,6 +615,7 @@ function sidebar(animate = false) {
     const id = entry.session_id,
       s = opened.get(id);
     const title = s?.title || entry.title || '新会话';
+    if (query && !title.toLowerCase().includes(query) && !id.toLowerCase().includes(query)) continue;
     const time = new Date(entry.activity_at ?? entry.mtime * 1000);
     const label = entry.pinned
       ? '置顶'
@@ -617,7 +636,8 @@ function sidebar(animate = false) {
     row.dataset.id = id;
     const busy = s ? !!(s.turn_id || s.sending || s.pendingInput) : entry.running;
     const b = button('', (e) => {
-      if (!e.detail || busy || e.pointerType === 'touch') return openSession(id);
+      if (p.open) return;
+      if (devices.mobile || !e.detail || busy || e.pointerType === 'touch') return openSession(id);
       if (e.detail === 1) selectionTimer = setTimeout(() => openSession(id).catch(warn), 240);
     });
     b.append(node('span', title));
@@ -642,17 +662,39 @@ function sidebar(animate = false) {
     const fork = forkButton(id);
     const del = iconButton('trash', '删除', () => removeSession(entry));
     del.disabled = busy;
-    row.append(
-      b,
+    const actions = [
       iconButton(entry.pinned ? 'unpin' : 'pin', entry.pinned ? '取消置顶' : '置顶', () =>
         pin(entry),
       ),
       fork,
       del,
-    );
+    ];
+    row.append(b);
+    if (devices.mobile) {
+      row.toggleAttribute('data-pinned', !!entry.pinned);
+      b.removeAttribute('title');
+      b.ondblclick = null;
+      b.setAttribute('aria-haspopup', 'menu');
+      b.oncontextmenu = (e) => {
+        e.preventDefault();
+        if (p.open || !b.isConnected || nav.closest('[inert]')) return;
+        const box = panel(title, b);
+        p.classList.add('session-menu');
+        for (const item of actions) {
+          const option = button(item.title, () => {
+            p.close();
+            item.click();
+          });
+          option.disabled = item.disabled;
+          option.append(item.firstElementChild.cloneNode(true));
+          box.append(option);
+        }
+        placeMenu(b);
+      };
+    } else row.append(...actions);
     content.append(row);
   }
-  if (!group) content.append(node('div', '暂无会话', 'group'));
+  if (!group) content.append(node('div', query ? '没有匹配的会话' : '暂无会话', 'group'));
   // Keep the spinner, focus and hover state of rows that did not change.
   reconcile(nav, content);
   if (old.size)
@@ -1675,8 +1717,8 @@ function controls() {
   }
   const title = s?.title || sessions.find((e) => e.session_id === s?.session_id)?.title || '新对话';
   if ($('title').textContent !== title) $('title').textContent = title;
-  $('title').title =
-    title + ' · 单击查找子任务' + (current && !busy ? ' · 双击重命名' : '');
+  if (!devices.ios)
+    $('title').title = title + ' · 单击查找子任务' + (current && !busy ? ' · 双击重命名' : '');
   const path = commands.agentPath();
   if (path) {
     const root = $('breadcrumbs').firstElementChild;
@@ -1981,7 +2023,7 @@ async function sessionAction(s, method, data) {
   );
 }
 const p = $('panel');
-p.querySelector('button').onclick = () => p.close();
+p.querySelector('button').onclick = devices.dismiss;
 p.onclick = (e) => {
   if (e.target !== p) return;
   const rect = p.getBoundingClientRect();
@@ -1991,7 +2033,7 @@ p.onclick = (e) => {
     e.clientY < rect.top ||
     e.clientY > rect.bottom
   )
-    p.close();
+    devices.dismiss();
 };
 
 const taskStates = {
@@ -2140,7 +2182,27 @@ function agentSearch(all = true) {
   };
   return refresh();
 }
+$('filter').oninput = () => {
+  sidebar();
+  $('sessions').scrollTop = 0;
+};
+$('filter').onkeydown = (e) => {
+  if (imeBusy(e)) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    $('sessions').querySelector('.session button')?.click();
+  } else if (e.key === 'Escape' && $('filter').value) {
+    e.preventDefault();
+    $('filter').value = '';
+    $('filter').oninput();
+  }
+};
 $('search').onclick = () => {
+  if (devices.ios) {
+    fold(false);
+    $('filter').focus({ preventScroll: true });
+    return;
+  }
   const { field, results } = searchPanel('搜索会话');
   field.oninput = () => {
     const query = field.value.trim().toLowerCase();
@@ -2176,14 +2238,16 @@ $('search').onclick = () => {
   field.oninput();
 };
 $('tasks').onclick = () => agentSearch();
-$('title').onclick = action((e) => {
-  if (!e.detail || e.pointerType === 'touch') return agentSearch();
-  if (e.detail === 1) selectionTimer = setTimeout(() => agentSearch().catch(warn), 240);
-});
-$('title').ondblclick = () => rename(current?.session_id, $('title'));
-$('title').onkeydown = (e) => {
-  if (e.key === 'F2') rename(current?.session_id, $('title'));
-};
+if (!devices.ios) {
+  $('title').onclick = action((e) => {
+    if (!e.detail || e.pointerType === 'touch') return agentSearch();
+    if (e.detail === 1) selectionTimer = setTimeout(() => agentSearch().catch(warn), 240);
+  });
+  $('title').ondblclick = () => rename(current?.session_id, $('title'));
+  $('title').onkeydown = (e) => {
+    if (e.key === 'F2') rename(current?.session_id, $('title'));
+  };
+}
 $('add').onclick = () =>
   menu($('add'), [
     ['添加文件或图片', () => $('picker').click(), 'clip'],
@@ -2292,6 +2356,10 @@ setInterval(() => {
 }, 200);
 const compact = matchMedia('(max-width:740px)');
 function fold(hidden) {
+  if (hidden && $('filter').value) {
+    $('filter').value = '';
+    $('filter').oninput();
+  }
   document.body.classList.toggle('fold', hidden);
   $('history').inert = hidden;
   const toggle = $('sidebar');

@@ -91,10 +91,10 @@ const devices = (() => {
     if (!d?.online) return d?.ssh ? ssh(d) : undefined;
     if (!reconnect && (creating || forking.size || [...opened.values()].some((s) => s.sending)))
       throw Error('正在提交，请稍后切换设备');
-    p.close();
-    if (id === selected && !connecting) return;
     switching = true;
     try {
+      await dismiss();
+      if (id === selected && !connecting) return;
       clearTimeout(selectionTimer);
       saveConversation();
       const maps = [drafts, fileDrafts, agentOutbox];
@@ -108,6 +108,7 @@ const devices = (() => {
       current = defaults = undefined;
       opened.clear();
       sessions = [];
+      $('filter').value = '';
       selected = id;
       const previous = saved.get(id);
       maps.forEach((map, i) => {
@@ -132,6 +133,18 @@ const devices = (() => {
     p.classList.add('devices');
     box.append(node('div', null, 'device-content'));
     return box.firstChild;
+  }
+  async function dismiss() {
+    if (ios && p.open && p.classList.contains('devices') && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const content = p.querySelector('.device-content');
+      const closing = p.animate(
+        [{ transform: getComputedStyle(p).transform }, { transform: 'translateY(100%)' }],
+        { duration: 180, easing: 'ease-in' },
+      );
+      await closing.finished.catch(() => {});
+      if (!content?.isConnected) return;
+    }
+    p.close();
   }
   function reset() {
     cleanup?.();
@@ -160,7 +173,7 @@ const devices = (() => {
         b.classList.toggle('offline', !d.online);
         b.disabled = !manage && !d.online && !d.ssh;
         b.append(icon(symbol(d)), node('span', d.name));
-        if (!d.id) b.append(node('small', '本机'));
+        if (!d.id && !mobile) b.append(node('small', '本机'));
         if (d.ssh) b.append(node('small', 'SSH', 'ssh-tag'));
         if (!d.online) b.append(node('small', d.ssh && !manage ? '登录' : '离线'));
         if (manage) b.append(icon('right'));
@@ -177,7 +190,7 @@ const devices = (() => {
       }
       if (!manage)
         box.append(link(popup ? '管理设备…' : '管理设备', 'settings', () => menuFor(null, true)));
-      if (!manage && (ios || document.body.classList.contains('mac')))
+      if (ios ? manage : !manage && document.body.classList.contains('mac'))
         box.append(link('共享配置', 'cloud', shared));
       if (popup) placeMenu(anchor);
     };
@@ -268,7 +281,7 @@ const devices = (() => {
   }
   function success(d) {
     const box = sheet(d.ssh ? '已连接 ' + d.name : '已与 ' + d.name + ' 配对');
-    const b = button('完成', () => p.close());
+    const b = button('完成', dismiss);
     b.className = 'primary';
     box.append(
       node('p', '当前会话保持不变。'),
@@ -311,7 +324,7 @@ const devices = (() => {
     const confirm = async (allow) => {
       if (allow) pairing.peer = device;
       await rpc('device/confirm', { request, allow });
-      if (!allow && box.isConnected) p.close();
+      if (!allow && box.isConnected) await dismiss();
     };
     const allow = button('允许配对', () => confirm(true));
     allow.className = 'primary';
@@ -410,8 +423,32 @@ const devices = (() => {
       error(box, e);
     }
   }
+  function invitation(url) {
+    const match = /^pie:\/\/pair\/([^/]+)\/(\d{12})\/([\w-]{43})$/.exec(url);
+    if (!match) throw Error('请扫描 Pie 的设备配对二维码。');
+    const addresses = match[1].split(',');
+    if (
+      addresses.length > 2 ||
+      !addresses.every((a) => /^(?:[\d.]+|\[[\da-f:]+\]):\d{1,5}$/i.test(a))
+    )
+      throw Error('无效的设备地址');
+    return { address: addresses[0], fallback: addresses[1], code: match[2], key: match[3] };
+  }
+  async function nativePair(camera) {
+    const box = p.querySelector('.device-content');
+    try {
+      const value = await desktop.invoke('pair_input', { camera });
+      if (!value || !box.isConnected || !p.open) return;
+      const params = /^\d{6}$/.test(value) ? { code: value } : invitation(value);
+      return join(sheet('连接设备'), params);
+    } catch (e) {
+      if (box.isConnected && p.open) error(box, e);
+    }
+  }
   function enter() {
+    if (ios && desktop) return nativePair(false);
     const box = sheet('输入配对码');
+    if (mobile) p.classList.add('pin-page');
     box.append(node('p', '连接同一 Wi-Fi，输入另一台设备二维码下方的 6 位数字。'));
     const form = node('form');
     box.append(form);
@@ -450,6 +487,7 @@ const devices = (() => {
     digits.focus({ preventScroll: true });
   }
   async function scan() {
+    if (ios && desktop) return nativePair(true);
     const box = sheet('扫码配对');
     if (mobile) p.classList.add('scanner');
     const video = node('video');
@@ -476,22 +514,8 @@ const devices = (() => {
         let pixels = '';
         for (let i = 0; i < rgb.length; i += 4) pixels += String.fromCharCode(rgb[i + 1]);
         const url = await rpc('device/scan', { pixels: btoa(pixels) });
-        const match = /^pie:\/\/pair\/([^/]+)\/(\d{12})\/([\w-]{43})$/.exec(url);
-        if (match && box.isConnected && p.open) {
-          const addresses = match[1].split(',');
-          if (
-            addresses.length > 2 ||
-            !addresses.every((a) => /^(?:[\d.]+|\[[\da-f:]+\]):\d{1,5}$/i.test(a))
-          )
-            throw Error('无效的设备地址');
-          const target = sheet('扫码配对');
-          return join(target, {
-            address: addresses[0],
-            fallback: addresses[1],
-            code: match[2],
-            key: match[3],
-          });
-        }
+        if (url?.startsWith('pie://pair/') && box.isConnected && p.open)
+          return join(sheet('扫码配对'), invitation(url));
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     } catch (e) {
@@ -597,6 +621,30 @@ const devices = (() => {
     });
     $('tasks').hidden = true;
     $('host').onclick = $('device').onclick = (e) => menuFor(e.currentTarget);
+    if (ios) {
+      const grip = p.querySelector('.heading');
+      let start;
+      grip.onpointerdown = (e) => {
+        if (!p.classList.contains('devices') || e.target.closest('button')) return;
+        grip.setPointerCapture(e.pointerId);
+        start = e.clientY;
+      };
+      grip.onpointermove = (e) => {
+        if (start != null) p.style.transform = 'translateY(' + Math.max(0, e.clientY - start) + 'px)';
+      };
+      grip.onpointerup = grip.onpointercancel = (e) => {
+        if (start == null) return;
+        if (e.type === 'pointerup' && e.clientY - start > 60) dismiss();
+        start = null;
+        p.style.transform = '';
+      };
+      p.addEventListener('cancel', (e) => {
+        if (p.classList.contains('devices')) {
+          e.preventDefault();
+          dismiss();
+        }
+      });
+    }
     p.addEventListener('close', () => {
       if (!p.open) {
         reset();
@@ -622,6 +670,7 @@ const devices = (() => {
   }
   return {
     setup,
+    dismiss,
     receive: route,
     header,
     ios,
@@ -634,28 +683,37 @@ const devices = (() => {
 
 // Leave vertical scrolling and horizontal gestures within code blocks alone.
 (() => {
-  let start;
-  document.addEventListener('pointerdown', (e) => {
+  let start, hold;
+  function reset() {
+    clearTimeout(hold);
     start = null;
-    if (e.pointerType !== 'touch' || !compact.matches || document.querySelector('dialog[open]'))
+  }
+  document.addEventListener('pointerdown', (e) => {
+    reset();
+    if (e.pointerType !== 'touch' || !e.isPrimary || document.querySelector('dialog[open]'))
       return;
+    const row = devices.mobile && e.target.closest('.session button:first-child');
+    if (row) {
+      hold = setTimeout(() => {
+        reset();
+        row.dispatchEvent(new Event('contextmenu', { cancelable: true }));
+      }, 480);
+    }
     const open = !document.body.classList.contains('fold');
-    if (open || (e.clientX < 32 && !e.target.closest('pre,textarea,input')))
+    if (row || (compact.matches && (open || (e.clientX < 32 && !e.target.closest('pre,textarea,input')))))
       start = { x: e.clientX, y: e.clientY, id: e.pointerId, open };
   });
   document.addEventListener('pointermove', (e) => {
     if (start?.id !== e.pointerId) return;
     const dx = e.clientX - start.x;
-    if (Math.abs(e.clientY - start.y) > 22) start = null;
-    else if ((start.open ? -dx : dx) > 42) {
+    const dy = Math.abs(e.clientY - start.y);
+    if (Math.abs(dx) > 10 || dy > 10) clearTimeout(hold);
+    if (dy > 22) reset();
+    else if (compact.matches && (start.open ? -dx : dx) > 42) {
       fold(start.open);
-      start = null;
+      reset();
     }
   });
-  document.addEventListener('pointercancel', () => {
-    start = null;
-  });
-  document.addEventListener('pointerup', () => {
-    start = null;
-  });
+  document.addEventListener('pointercancel', reset);
+  document.addEventListener('pointerup', reset);
 })();

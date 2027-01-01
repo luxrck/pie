@@ -25,6 +25,16 @@ fn main() {
             .flag("-fblocks")
             .compile("pie_cloud");
         if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+            println!("cargo:rerun-if-changed=src/ios.m");
+            cc::Build::new()
+                .file("src/ios.m")
+                // Also embed framework link directives for Xcode's static library build.
+                .flag("-fmodules")
+                .flag("-fobjc-arc")
+                .flag("-fblocks")
+                .compile("pie_ios");
+            println!("cargo:rustc-link-lib=framework=AVFoundation");
+            println!("cargo:rustc-link-lib=framework=QuartzCore");
             println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
         }
     }

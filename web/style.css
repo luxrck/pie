@@ -65,6 +65,59 @@
   overflow-x: hidden;
   scrollbar-width: none;
 }
+#history-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 4px 10px;
+  padding: 0 13px;
+  background: var(--chip);
+  color: var(--weak);
+  border-radius: 22px;
+}
+#filter {
+  height: 40px;
+  flex: 1;
+  font-size: 16px;
+  outline: 0;
+  color: var(--ink);
+  -webkit-appearance: none;
+}
+.ios #title {
+  white-space: nowrap;
+}
+.mobile #toolbar #theme {
+  margin-left: auto;
+}
+.mobile.fold #toolbar #theme {
+  display: none;
+}
+.mobile.fold #toolbar #new {
+  margin-left: auto;
+}
+.mobile .session {
+  -webkit-touch-callout: none;
+}
+.mobile #panel.session-menu {
+  width: min(228px, 80vw);
+}
+.mobile #panel.session-menu button {
+  justify-content: space-between;
+  padding: 0 14px;
+  font-size: 16px;
+  min-height: 44px;
+  color: var(--ink);
+}
+.mobile #panel.session-menu button:has(.trash) {
+  color: light-dark(#d92723, #ff635b);
+  border-top: 1px solid var(--divider);
+}
+.mobile #panel.session-menu button:disabled {
+  opacity: 0.45;
+}
+.mobile #panel.session-menu svg {
+  color: inherit;
+}
 #sessions::-webkit-scrollbar {
   display: none;
 }
@@ -2015,6 +2068,26 @@ main header:has(#host:not([hidden])) {
   border-radius: 8px;
 }
 
+@keyframes sheet-up {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+@keyframes dim {
+  from { background: transparent; }
+  to { background: #0004; }
+}
+.ios #panel.devices[open] {
+  animation: sheet-up 270ms cubic-bezier(.22,.78,.22,1);
+}
+.ios #panel.devices::backdrop {
+  background: #0004;
+  animation: dim 230ms ease-out;
+}
+.ios #panel.devices .heading {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
 /* iPhone. Only the controls float over the conversation. Text stays on the page. */
 @media (max-width: 740px) {
   body.ios {
@@ -2146,15 +2219,20 @@ main header:has(#host:not([hidden])) {
   }
   .ios #composer {
     border-radius: 31px;
-    padding: 15px 10px 8px 18px;
+    padding: 0 10px 8px 18px;
   }
   .ios .draft {
     font-size: 17px;
-    margin-bottom: 8px;
+    margin: 0 -10px 0 -18px;
   }
   .ios #input {
+    padding: 15px 10px 10px 20px;
+    min-height: 49px;
     line-height: 24px;
     max-height: min(28dvh, 146px);
+  }
+  .ios #files:not(:empty) {
+    padding-top: 12px;
   }
   .ios .controls {
     margin-left: -9px;
@@ -2214,6 +2292,7 @@ main header:has(#host:not([hidden])) {
     border-radius: 24px;
   }
   .ios #history {
+    height: var(--viewport-height, 100dvh);
     border: 0;
     border-radius: 0 28px 28px 0;
     background: light-dark(#f8f8facf, #202023df);
@@ -2230,9 +2309,6 @@ main header:has(#host:not([hidden])) {
   }
   .ios .session button:first-child {
     font-size: 16px;
-  }
-  .ios .session .icon {
-    height: 40px;
   }
   .ios aside footer {
     border: 0;
@@ -2265,7 +2341,21 @@ main header:has(#host:not([hidden])) {
   .ios #panel.devices .heading {
     justify-content: center;
     position: relative;
-    height: 40px;
+    height: 62px;
+    padding-top: 22px;
+    margin-top: -22px;
+  }
+  .ios #panel.devices::before {
+    display: none;
+  }
+  .ios #panel.devices .heading::before {
+    content: '';
+    position: absolute;
+    top: 10px;
+    width: 36px;
+    height: 4px;
+    border-radius: 4px;
+    background: var(--border);
   }
   .ios #panel.devices .heading button {
     position: absolute;
@@ -2289,6 +2379,12 @@ main header:has(#host:not([hidden])) {
   }
   .ios #panel.devices .device-row:has(.check) {
     background: var(--chip);
+  }
+  .ios #panel.devices .pair-actions .device-link {
+    border-radius: 25px;
+    color: var(--accent);
+    font-size: 16px;
+    gap: 6px;
   }
   .ios #panel.devices .device-row small {
     font-size: 14px;
@@ -2364,6 +2460,7 @@ main header:has(#host:not([hidden])) {
   padding: 0;
   cursor: text;
 }
+body #panel.devices.pin-page,
 body #panel.devices.scanner {
   inset: 0;
   width: 100%;
@@ -2374,10 +2471,17 @@ body #panel.devices.scanner {
   padding: 0;
   border: 0;
   border-radius: 0;
+}
+body #panel.devices.pin-page {
+  padding: calc(env(safe-area-inset-top) + 16px) 22px;
+  background: var(--canvas);
+}
+body #panel.devices.scanner {
   background: #101012;
   color: white;
   overflow: hidden;
 }
+#panel.devices.pin-page::before,
 #panel.devices.scanner::before {
   display: none;
 }

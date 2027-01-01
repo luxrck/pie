@@ -66,8 +66,11 @@ async fn toolbar(
     use objc2_foundation::NSString;
     use objc2_ui_kit::{
         NSObjectUIAccessibility, UIAction, UIButton, UIButtonConfiguration,
-        UIButtonConfigurationCornerStyle, UIColor, UIImage, UIUserInterfaceStyle, UIView,
+        UIButtonConfigurationCornerStyle, UIColor, UIUserInterfaceStyle, UIView,
     };
+    unsafe extern "C" {
+        fn pie_toolbar_icon(config: *const UIButtonConfiguration, compose: bool);
+    }
 
     if !objc2::available!(ios = 26.0) {
         return Ok(false);
@@ -81,9 +84,9 @@ async fn toolbar(
         // for the duration of the closure. No raw pointers escape it.
         let view = unsafe { &*platform.inner().cast::<UIView>() };
         let Some(parent) = view.superview() else { return };
-        for (tag, id, title, symbol) in [
-            (0x50494501, "sidebar", "展开侧栏", "line.3.horizontal"),
-            (0x50494502, "new", "新建会话", "square.and.pencil"),
+        for (tag, id, title) in [
+            (0x50494501, "sidebar", "展开侧栏"),
+            (0x50494502, "new", "新建会话"),
         ] {
             let existing = parent.viewWithTag(tag);
             let Some([inset, top, size]) = layout else {
@@ -99,8 +102,8 @@ async fn toolbar(
                 let config = UIButtonConfiguration::glassButtonConfiguration(mtm);
                 config.setCornerStyle(UIButtonConfigurationCornerStyle::Capsule);
                 config.setBaseForegroundColor(Some(&UIColor::labelColor()));
-                let Some(image) = UIImage::systemImageNamed(&NSString::from_str(symbol)) else { return };
-                config.setImage(Some(&image));
+                // SAFETY: UIKit borrows the configuration on this main thread.
+                unsafe { pie_toolbar_icon(&*config, id == "new") };
                 let app = app.clone();
                 let label = label.clone();
                 let handler = RcBlock::new(move |_: std::ptr::NonNull<UIAction>| {
@@ -130,6 +133,44 @@ async fn toolbar(
     Ok(rx.await.unwrap_or(false))
 }
 
+// The camera preview and the numeric keypad stay in UIKit. Only the scanned
+// invitation or six typed digits cross the boundary to the local device UI.
+#[cfg(target_os = "ios")]
+#[tauri::command]
+async fn pair_input(webview: tauri::Webview, camera: bool) -> Result<Option<String>, String> {
+    use block2::RcBlock;
+    use std::ffi::{CStr, c_char, c_void};
+    unsafe extern "C" {
+        fn pie_pair_input(view: *mut c_void, camera: bool, done: *mut c_void);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    webview
+        .with_webview(move |platform| {
+            let sender = std::cell::Cell::new(Some(tx));
+            let done = RcBlock::new(move |value: *const c_char| {
+                if let Some(tx) = sender.take() {
+                    // SAFETY: UIKit calls the block on the main thread with a borrowed UTF-8 string.
+                    let text = (!value.is_null()).then(|| {
+                        unsafe { CStr::from_ptr(value) }
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    let _ = tx.send(text);
+                }
+            });
+            // SAFETY: the view is borrowed for this call and the controller copies the block.
+            unsafe {
+                pie_pair_input(
+                    platform.inner().cast(),
+                    camera,
+                    RcBlock::as_ptr(&done).cast(),
+                )
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|_| "无法打开配对页面".to_owned())
+}
+
 #[tauri::mobile_entry_point]
 pub fn run() {
     // Tauri creates its HTTP client before the first Pie session.
@@ -141,6 +182,7 @@ pub fn run() {
         connect,
         send,
         toolbar,
+        pair_input,
         crate::cloud::cloud
     ]);
     #[cfg(not(target_os = "ios"))]
