@@ -196,7 +196,7 @@ async fn invoke(
 ) -> Result<Output, String> {
     let config = toml_to_json(config);
     // `state` 与 wasm 工具同源：会话槽里「本工具上一次交回的那份」。
-    let state = ctx.state.get(name).unwrap_or_else(|| json!({}));
+    let state = ctx.state.inner.get(name).unwrap_or_else(|| json!({}));
     // `args` 里 `_` 开头的键是**旧机制的私有参数**（内置工具还在用）：L1 工具从 `config` 读，
     // 所以这里摘掉，别让两个来源同时出现在一个 payload 里。
     let mut args = args;
@@ -222,7 +222,7 @@ async fn invoke(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PIE_TOOL_NAME", name);
-    if let Some(dir) = ctx.session_dir() {
+    if let Some(dir) = ctx.session.dir() {
         cmd.env("PIE_SESSION_DIR", dir);
     }
     let state_dir = ctx.storage.root.join("state").join(name);

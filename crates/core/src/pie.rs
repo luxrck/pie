@@ -67,7 +67,7 @@ pub struct Pie {
     pub config: Config,
     pub storage: crate::Storage,
     pub llm: LlmClient,
-    pub registry: Registry,
+    pub registry: Arc<Registry>,
     pub state: Arc<State>,
     pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::op::Request>>>,
     pub inbox: crate::inbox::Inbox,
@@ -280,7 +280,7 @@ impl Pie {
 
     /// 开头的 system 消息合并为提示词，中间的 system 保持原位。
     fn prepare_input(&mut self, messages: &mut Vec<Message>) -> Result<(), LlmError> {
-        self.ctx().prepare_files(messages)?;
+        Message::prepare_files(&self.config, &self.storage, &self.session.path, messages)?;
         let count = messages.iter().take_while(|m| m.role == "system").count();
         let system = messages
             .drain(..count)
@@ -441,7 +441,7 @@ impl Pie {
         registry
             .configure(&self.config)
             .map_err(crate::Error::Args)?;
-        self.registry = registry;
+        self.registry = Arc::new(registry);
         self.subscriptions = self.bus.bind(&self.registry);
         self.bus.set_ctx(self.ctx());
         self.sync(SystemSync::Runtime);
@@ -458,7 +458,7 @@ impl Pie {
     /// 「session 正忙」就是它）。所以扩展要「调回原工具」只有两条路：回合开始前就把句柄取好留着，
     /// 或者走决策点的回话（`ReplaceCall`）让循环自己调。名字不在注册表里 → `None`。
     pub fn tool(&self, name: &str) -> Option<ToolHandle> {
-        let registry = Arc::new(self.registry.clone());
+        let registry = self.registry.clone();
         registry.handle(name, self.ctx())
     }
 
@@ -486,7 +486,7 @@ impl Pie {
         let mut input = input.into();
         cancel.reset();
         let run = async {
-            let registry = Arc::new(self.registry.clone());
+            let registry = self.registry.clone();
             let mut turn = Turn {
                 bus: self.bus.clone(),
                 cancel: self.cancel.clone(),
@@ -495,10 +495,7 @@ impl Pie {
                 parallel,
                 options,
                 llm: self.llm.clone(),
-                ctx: Ctx {
-                    tools: Some(registry.clone()),
-                    ..self.ctx()
-                },
+                ctx: self.ctx(),
                 registry,
                 inbox: self.inbox.clone(),
                 id: self.bus.id("t"),
@@ -552,7 +549,7 @@ impl Pie {
                     let answer = turn
                         .run(session.context().clone(), input.take(), |message| {
                             if message.role == "tool" {
-                                session.record_state(&ctx.state, registry);
+                                session.record_state(&ctx.state.inner, registry);
                             }
                             append(session, bus, &ctx, message)?;
                             Ok(session.context().clone())
@@ -730,16 +727,18 @@ impl Pie {
     /// 缺省才是进程 cwd。
     pub fn ctx(&self) -> Ctx {
         Ctx {
-            session: self.session.view(self.config.effective_cwd()),
+            session: self.session.view(&self.config),
             ui: self.llm.ui().clone(),
             pending_ops: Arc::downgrade(&self.pending_ops),
             config: std::sync::Arc::new(self.config.clone()),
             storage: self.storage.clone(),
-            state: self.state.clone(),
+            state: crate::StateMap {
+                inner: self.state.clone(),
+                ..Default::default()
+            },
             cancel: Some(self.cancel.clone()),
             call: Default::default(),
-            tools: Some(Arc::new(self.registry.clone())),
-            owner: String::new(),
+            tools: Some(self.registry.clone()),
             stack: Vec::new(),
             driver: None,
             closed: Some(self.closed.clone()),
@@ -848,7 +847,7 @@ impl Pie {
             config: config.clone(),
             storage: storage.clone(),
             llm,
-            registry,
+            registry: Arc::new(registry),
             state,
             pending_ops: Default::default(),
             follow_up: FollowUp::new(bus.clone()),
@@ -901,10 +900,7 @@ impl Pie {
                 return;
             }
             let bus = &self.bus;
-            let base = Ctx {
-                tools: Some(Arc::new(self.registry.clone())),
-                ..self.ctx()
-            };
+            let base = self.ctx();
             let _ = self.state.get_or_init(|| {
                 let mut instances = Vec::new();
                 let mut subs = Vec::new();

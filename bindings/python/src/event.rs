@@ -150,23 +150,50 @@ impl PyCtx {
     #[getter]
     fn session(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let v = &self.0.session;
-        crate::json_to_py(
-            py,
-            &serde_json::json!({"id":v.id,"path":v.path,"cwd":v.cwd,"model":self.0.config.model,"effort":self.0.config.reasoning_effort,"title":v.title}),
-        )
+        Ok(py
+            .import("pie._tool")?
+            .getattr("SessionView")?
+            .call1((
+                &v.id,
+                &v.title,
+                &v.path,
+                &v.cwd,
+                &v.model,
+                &v.reasoning_effort,
+            ))?
+            .unbind())
     }
-    fn extension_state(&self, py: Python<'_>, owner: &str) -> PyResult<Py<PyAny>> {
-        if !self.0.owner().is_empty() && owner != self.0.owner() {
-            return Err(PyValueError::new_err("只能访问自己的扩展状态"));
-        }
-        crate::json_to_py(py, &self.0.state.extension(owner).unwrap_or(Value::Null))
+    #[getter]
+    fn call(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let v = &self.0.call;
+        Ok(py
+            .import("pie._tool")?
+            .getattr("CallInfo")?
+            .call1((&v.id, &v.name, v.origin, v.depth))?
+            .unbind())
     }
-    fn set_extension_state(&self, owner: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        if !self.0.owner().is_empty() && owner != self.0.owner() {
-            return Err(PyValueError::new_err("只能访问自己的扩展状态"));
-        }
-        self.0.state.put_extension(owner, crate::py_to_json(data)?);
-        Ok(())
+    #[getter]
+    fn owner(&self) -> &str {
+        self.0.owner()
+    }
+    #[getter]
+    fn state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(py
+            .import("pie._tool")?
+            .getattr("_State")?
+            .call1((PyState(self.0.state.clone()),))?
+            .unbind())
+    }
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+    #[cfg(feature = "asyncio")]
+    fn cancelled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let ctx = self.0.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            ctx.cancelled().await;
+            Ok(())
+        })
     }
     #[pyo3(signature=(method,**params))]
     fn submit(
@@ -208,9 +235,35 @@ impl PyCtx {
         let _enter = crate::runtime().enter();
         self.0.emit(topic, data).map_err(PyValueError::new_err)
     }
-    fn confirm(&self, py: Python<'_>, prompt: String) -> PyResult<bool> {
-        py.detach(|| self.0.confirm(prompt))
-            .map_err(PyRuntimeError::new_err)
+}
+
+#[pyclass(name = "_StateMap", module = "pie", frozen)]
+pub(crate) struct PyState(pie::StateMap);
+
+#[pymethods]
+impl PyState {
+    fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
+        let value = self
+            .0
+            .get(key)
+            .ok_or_else(|| PyKeyError::new_err(key.to_owned()))?;
+        crate::json_to_py(py, &value)
+    }
+    fn __setitem__(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.0.insert(key, crate::py_to_json(value)?);
+        Ok(())
+    }
+    fn __delitem__(&self, key: &str) -> PyResult<()> {
+        self.0
+            .remove(key)
+            .ok_or_else(|| PyKeyError::new_err(key.to_owned()))?;
+        Ok(())
+    }
+    fn keys(&self) -> Vec<String> {
+        self.0.keys()
+    }
+    fn clear(&self) {
+        self.0.clear()
     }
 }
 

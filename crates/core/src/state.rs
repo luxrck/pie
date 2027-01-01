@@ -9,6 +9,90 @@ use serde_json::{Value, json};
 
 use crate::sync::LockExt;
 
+/// 单个扩展在当前会话中的 JSON 字典。读写都不将锁带出方法。
+#[derive(Clone, Default)]
+pub struct StateMap {
+    pub(crate) inner: Arc<State>,
+    pub(crate) owner: String,
+}
+
+impl StateMap {
+    fn key(&self) -> String {
+        format!(
+            "extension/{}",
+            if self.owner.is_empty() {
+                "session"
+            } else {
+                &self.owner
+            }
+        )
+    }
+
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.inner
+            .data
+            .lock_ok()
+            .values
+            .get(&self.key())?
+            .get(key)
+            .cloned()
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.inner
+            .data
+            .lock_ok()
+            .values
+            .get(&self.key())
+            .is_some_and(|v| v.get(key).is_some())
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        let data = self.inner.data.lock_ok();
+        data.values
+            .get(&self.key())
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn insert(&self, key: &str, value: Value) -> Option<Value> {
+        self.edit(|m| m.insert(key.into(), value))
+    }
+
+    pub fn remove(&self, key: &str) -> Option<Value> {
+        self.edit(|m| m.remove(key))
+    }
+
+    pub fn clear(&self) {
+        self.edit(|m| m.clear());
+    }
+
+    fn edit<T>(&self, f: impl FnOnce(&mut serde_json::Map<String, Value>) -> T) -> T {
+        let key = self.key();
+        let mut data = self.inner.data.lock_ok();
+        let Data { values, before, .. } = &mut *data;
+        before
+            .entry(key.clone())
+            .or_insert_with(|| values.get(&key).cloned());
+        let value = values.entry(key.clone()).or_insert_with(|| json!({}));
+        if !value.is_object() {
+            *value = json!({});
+        }
+        let map = value.as_object_mut().unwrap();
+        let result = f(map);
+        if map.is_empty() {
+            values.remove(&key);
+        }
+        result
+    }
+
+    /// Native-only objects live for the session. They never enter the JSON log.
+    pub fn get_or_init<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Arc<T> {
+        self.inner.get_or_init(init)
+    }
+}
+
 /// 每个 Pie 一份。JSON 键持久化，类型化对象只活在进程内。
 #[derive(Default)]
 pub struct State {
@@ -165,6 +249,44 @@ impl std::fmt::Debug for State {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scoped_updates_are_atomic_and_restore_by_owner() {
+        use super::*;
+        let state = StateMap {
+            owner: "memory".into(),
+            ..Default::default()
+        };
+        let other = StateMap {
+            owner: "other".into(),
+            inner: state.inner.clone(),
+        };
+        other.insert("0", json!("not mine"));
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let map = state.clone();
+                scope.spawn(move || map.insert(&i.to_string(), json!(i)));
+            }
+        });
+        assert_eq!(state.keys().len(), 8);
+        assert_eq!(other.get("0"), Some(json!("not mine")));
+        let changes = state.inner.take_changes(&HashMap::new());
+        let restored = StateMap {
+            owner: "memory".into(),
+            ..Default::default()
+        };
+        restored.inner.restore("memory", &changes["memory"]);
+        assert_eq!(restored.get("0"), Some(json!(0)));
+        restored.remove("0");
+        restored.insert("0", json!(0));
+        assert!(restored.inner.take_changes(&HashMap::new()).is_empty());
+        restored.clear();
+        assert!(!restored.contains_key("0"));
+        assert_eq!(
+            restored.inner.take_changes(&HashMap::new())["memory"],
+            json!({"tools":{}})
+        );
+    }
+
     #[test]
     fn nested_initializers_share_each_type() {
         let state = super::State::default();

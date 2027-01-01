@@ -143,7 +143,7 @@ impl Output {
         let spill = ctx
             .storage
             .store(
-                ctx.session_dir(),
+                ctx.session.dir(),
                 crate::StoreType::Raw { prefix, body: full },
             )
             .ok();
@@ -151,7 +151,7 @@ impl Output {
         // 两种情况：临时会话（根本没给目录）/ 落盘失败（磁盘满…）。
         let mut content = head;
         if spill.is_none() {
-            content.push_str(if ctx.session_dir().is_none() {
+            content.push_str(if ctx.session.dir().is_none() {
                 "\n…（输出超过上限，已截断；本次调用没有会话目录，全文不保存）"
             } else {
                 "\n…（输出超过上限，已截断；全文落盘失败，内容不可恢复）"
@@ -535,7 +535,8 @@ pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 
 impl Ctx {
     /// 嵌套调用受深度和自调用限制。工具错误以文本返回给扩展。
-    pub async fn call(&self, name: &str, args: Value) -> Result<String, String> {
+    #[cfg(any(test, feature = "wasm"))]
+    pub(crate) async fn call(&self, name: &str, args: Value) -> Result<String, String> {
         let registry = self
             .tools
             .as_ref()
@@ -1073,7 +1074,7 @@ mod tests {
     fn fit_truncates_without_a_session_dir_and_says_so() {
         let mut ctx = Ctx::default();
         ctx.call.name = "bash".into();
-        assert!(ctx.session_dir().is_none());
+        assert!(ctx.session.dir().is_none());
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
         let cut = Output::fit(
             &ctx,

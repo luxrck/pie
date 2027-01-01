@@ -43,7 +43,7 @@ impl Live {
         let view = Arc::new(Mutex::new(View::new(id, out, interactive, reasoning)));
         view.lock_ok().refresh(&s);
         let sink = Arc::downgrade(&view);
-        s.ctx().ui.install(move |m| {
+        s.llm.ui().install(move |m| {
             if let Some(sink) = sink.upgrade() {
                 sink.lock_ok().ui(m)
             }

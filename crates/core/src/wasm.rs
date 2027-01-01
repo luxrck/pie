@@ -110,6 +110,7 @@ impl bindings::pie::ext::host::Host for StoreData {
     fn state(&mut self) -> String {
         self.ctx
             .state
+            .inner
             .get(&self.ctx.call.name)
             .map(|v| v.to_string())
             .unwrap_or_else(|| "{}".to_string())
@@ -264,6 +265,7 @@ impl bindings_ext::pie::ext::host::Host for StoreData {
     fn state(&mut self) -> String {
         self.ctx
             .state
+            .inner
             .get(&self.ctx.call.name)
             .map(|v| v.to_string())
             .unwrap_or_else(|| "{}".to_string())
@@ -1075,7 +1077,11 @@ impl WasmTool {
             let path = path.clone();
             Box::pin(async move {
                 // `state` 从会话槽里取「本工具上一次交回的那份」；没有就是 `{}`。
-                let state = ctx.state.get(&ctx.call.name).unwrap_or_else(|| json!({}));
+                let state = ctx
+                    .state
+                    .inner
+                    .get(&ctx.call.name)
+                    .unwrap_or_else(|| json!({}));
                 // 超时：`args.timeout_seconds`（模型给的 / 配置注入的默认值）> 自报的 > 缺省。
                 // `timeout_seconds` 是宿主的参数 → 算完就摘掉，guest 看不到。
                 let mut args = args;
@@ -1313,6 +1319,7 @@ mod tests {
                 path: "/tmp/pie-smoke".into(),
                 cwd: "/tmp".into(),
                 title: "t".to_string(),
+                ..Default::default()
             },
             ..Ctx::default()
         };
@@ -1686,7 +1693,7 @@ impl v2::pie::operations::host::Host for StoreData {
             .as_ref()
             .and_then(|r| r.operation(&method))
             .ok_or("unknown operation")?;
-        if reg.owner == self.ctx.owner
+        if reg.owner == self.ctx.owner()
             || self.ctx.stack.contains(&format!("@{}", reg.owner))
             || (!reg.exports.contains_key("tool")
                 || !matches!(reg.definition.handler, crate::Handler::Context(_)))
@@ -1766,7 +1773,7 @@ async fn guest(path: &Path, mut ctx: Ctx, input: Value) -> Result<Value, String>
         Some(v) => v,
         None => instantiate(&component(path)?).await?,
     };
-    ctx.stack.push(format!("@{}", ctx.owner));
+    ctx.stack.push(format!("@{}", ctx.owner()));
     store.data_mut().ctx = ctx;
     arm(&mut store, EXT_EVENT_LIMIT);
     let encoded = input.to_string();

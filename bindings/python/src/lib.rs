@@ -438,6 +438,7 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConfig>()?;
     m.add_class::<PyEvent>()?;
     m.add_class::<event::PyCtx>()?;
+    m.add_class::<event::PyState>()?;
     m.add_class::<PyLlmClient>()?;
     m.add_class::<PyRegistry>()?;
     m.add_class::<tools::PyOutput>()?;

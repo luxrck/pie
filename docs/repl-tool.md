@@ -74,7 +74,7 @@ pie.tools(registry)?;
 > - 标识符：`ToolRegistry` → **`Registry`**、`Entry` → **`Plugin`**（2026-10-10 词汇清扫）；
  > - **传输层在 `crates/core/src/repl/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
 >   文中的 `owner task` / 「读帧不进 `select!`」那套写法已删（换成读线程 + `oneshot`，理由见 `repl/host.rs` 模块头）；
-> - 下文的 `ToolCtx` 对应当前的 [Ctx](events.md#执行上下文)。会话目录和配置从 `ctx.session` 与 `ctx.config` 读取。
+> - 下文的 `ToolCtx` 对应当前的 [Ctx](events.md#执行上下文)。会话目录和模型从 `ctx.session` 读取。
 > - 下文的 `SessionState` 对应 [State](../crates/core/src/state.rs)。工具通过 `ctx.state.get_or_init` 复用解释器，进程内对象不写入会话日志。
 
 > 状态：**路线 B 已实现**（2026-10-01）。落地记录见 `docs/CHANGELOG.md`；本文档转为「设计依据」保留。

@@ -204,10 +204,7 @@ async fn request(ctx: Ctx, fallback: &str, payload: Value) -> OpResult {
         slot = worker.0.lock() => slot,
     };
     if slot.is_none() {
-        let python = ctx
-            .config
-            .python_interpreter()
-            .unwrap_or_else(|| fallback.to_owned());
+        let python = ctx.python().unwrap_or_else(|| fallback.to_owned());
         let python = pie_core::storage::expand_tilde(&python);
         let script = [super::INIT, super::RUNTIME, include_str!("ops.py")].join("\n");
         let spec = Spec::new("cu", &python.to_string_lossy(), &script);
@@ -248,7 +245,7 @@ async fn request(ctx: Ctx, fallback: &str, payload: Value) -> OpResult {
         let file = ctx
             .storage
             .store(
-                ctx.session_dir(),
+                ctx.session.dir(),
                 StoreType::Blob {
                     data: &data,
                     ext: ".png",

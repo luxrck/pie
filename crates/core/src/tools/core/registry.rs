@@ -417,7 +417,7 @@ impl Registry {
             return err(format!("递归操作: {name}"));
         }
         ctx.stack.push(name.into());
-        ctx.owner = reg.owner.clone();
+        ctx.state.owner.clone_from(&reg.owner);
         ctx.driver = None;
         if ctx.tools.is_none() {
             ctx.tools = Some(Arc::new(self.clone()));

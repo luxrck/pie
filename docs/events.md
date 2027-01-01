@@ -10,15 +10,14 @@ Rust 工具和监听器共用 `Ctx`。保留上下文的克隆不会使快照自
 
 | 字段 | 内容 |
 | --- | --- |
-| `session` | `SessionView` 快照，含 ID、会话目录、工作目录和标题 |
-| `config` | 生效配置快照，模型和思考档位取自 `ctx.config.model` 和 `ctx.config.reasoning_effort` |
+| `session` | `SessionView` 快照，含 ID、会话目录、工作目录、标题、`model` 和 `reasoning_effort` |
 | `storage` | 与当前 Pie 相同的数据根和文件读写能力。独立工具可用 `ctx.storage = storage` 指定目录 |
-| `state` | 工具和扩展共享的 JSON 状态与进程内对象。待执行操作由 Pie 单独管理 |
-| `cancel` | 可选的取消信号 |
-| `call` | 工具调用信息 `name`、`id`、`depth`。普通事件监听器从事件本身读取工具名和 `call_id` |
-| `tools` | 可选的嵌套调用句柄 |
+| `state` | 按会话和扩展隔离的 JSON 字典。待执行操作由 Pie 单独管理 |
+| `cancel` | 通过 `ctx.is_cancelled()` 查询，或等待 `ctx.cancelled()` |
+| `call` | 工具调用信息 `name`、`id`、`origin`、`depth`。普通事件监听器从事件本身读取工具名和 `call_id` |
+| `owner()` | 宿主分配的扩展名，Python 使用 `ctx.owner` |
 
-`ctx.session_dir()` 从 `ctx.session.path` 取值，空路径返回 `None`，不会向进程工作目录写入会话产物。
+`ctx.session.dir()` 从 `ctx.session.path` 取值，空路径返回 `None`，不会向进程工作目录写入会话产物。
 WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见 [WASM 扩展](wasm-extension.md)。
 
 ## 回合与步骤
@@ -34,7 +33,7 @@ WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见
 
 ```rust,ignore
 let _sub = pie.on("tool/requested", |event, ctx| {
-    if event.data["name"] == "bash" && !ctx.confirm("允许执行这个命令吗？")? {
+    if event.data["name"] == "bash" && ctx.submit("ui/confirm", serde_json::json!({"prompt":"允许执行这个命令吗？"}))?.ready().is_none_or(|r| r.body() != "true") {
         return Err("用户拒绝执行".into());
     }
     Ok(())
@@ -116,15 +115,13 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 | 时机 | 操作 | 回执 |
 | --- | --- | --- |
 | 立即 | `turn/cancel`、`ui/notify`、`ui/status`、`ui/progress`、`tab/open`、`tab/update`、`tab/focus`、`tab/close` | `applied`，UI 表示已投递 |
-| 等待前端回答 | `ui/confirm`、`ui/input`、`ui/select` | 回执返回回答，前端缺失或取消会报错。`ctx.confirm` 直接返回布尔值 |
+| 等待前端回答 | `ui/confirm`、`ui/input`、`ui/select` | 回执返回回答，前端缺失或取消会报错 |
 | 步骤之间或回合收尾 | `model/set`、`thinking/set`、`context/compact`、`context/clear`、`context/inject`、`inbox/send` | `queued`，实际生效看事件或诊断 |
 
 Rust 的 `ctx.submit` 在返回 `Receipt` 前已经提交，丢弃回执不撤销操作。普通扩展操作返回 `pending`，可直接等待。工具和同步等待中的监听器提交会话写操作得到 `queued`，此时等待立即报错，切勿重提。外部调用方可用 `Ctx::client(&pie).await` 获取可唤醒空闲会话的上下文，等待最终结果。已持有可写 Pie 的宿主使用 `pie.apply(op).await`。Python 可用 `await receipt` 或 `receipt.result()`。执行失败、取消和超时时，Python 的 `pie.OpError.output` 与 WASM v2 的 `ok` 都保留原始输出。无法调用时，Python 异常的 `output` 为 `None`，WASM 返回 `err`。详见 [Python 绑定](python-bindings.md) 和 [WASM 扩展](wasm-extension.md)。
 
 队列按会话隔离，独立构造的上下文和已释放会话的上下文无法提交排队操作。宿主一次取走一批，释放队列锁后再执行。`context/inject` 向本会话追加持久化的合成消息，
-`inbox/send` 给会话树中另一个目标递话。Rust 扩展通过 `ctx.state.extension(owner)` 和
-`ctx.state.put_extension(owner, data)` 读写 JSON 状态。Python 使用 `ctx.extension_state(owner)` 和
-`ctx.set_extension_state(owner, data)`，沿用 V4 的 `session/state` 与 `data.hooks`。
+`inbox/send` 给会话树中另一个目标递话。Rust 扩展通过 `ctx.state.get(key)` 和 `ctx.state.insert(key, value)` 读写 JSON 状态。Python 使用 `ctx.state[key] = value`。读取列表或对象得到副本，修改后需赋回。状态按扩展隔离，沿用 V4 的 `session/state` 与 `data.hooks`。
 纯内存状态可以使用 Rust 的 `ctx.state.get_or_init`。
 
 ## 词表与 RPC

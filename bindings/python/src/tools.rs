@@ -144,7 +144,9 @@ fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<t
                 "工具 {tool} 的 state 必须是 dict"
             )));
         }
-        ctx.state.set(tool, value);
+        for (key, item) in value.as_object().unwrap() {
+            ctx.state.insert(key, item.clone());
+        }
     }
     let mut headers = tools::Header::new();
     if let Some(Value::Object(map)) = header {

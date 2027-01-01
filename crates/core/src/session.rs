@@ -293,11 +293,13 @@ impl Session {
     }
 
     /// 供回调使用的只读会话信息，不持有文件锁。
-    pub fn view(&self, cwd: PathBuf) -> crate::ctx::SessionView {
+    pub fn view(&self, config: &crate::Config) -> crate::ctx::SessionView {
         crate::ctx::SessionView {
             id: config::name_of(&self.path),
             path: self.path.clone(),
-            cwd,
+            cwd: config.effective_cwd(),
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
             title: self.title.clone().unwrap_or_default(),
         }
     }
@@ -396,7 +398,7 @@ impl Session {
         &mut self,
         history: &[Message],
         mut point: Option<entry::Fork>,
-        ctx: &crate::Ctx,
+        storage: &crate::Storage,
     ) -> Result<(), String> {
         let mut messages = Self::fork_messages(history);
         for message in &mut messages {
@@ -408,7 +410,7 @@ impl Session {
                     continue;
                 };
                 point = None;
-                if let Err(err) = ctx.store_file(file) {
+                if let Err(err) = file.store(storage, &self.path) {
                     crate::notice::warn(err.to_string());
                     let id = file.preview().id;
                     message.attachments.retain(|a| a.id != id);

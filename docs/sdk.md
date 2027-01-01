@@ -283,7 +283,7 @@ let after = output.context;
     判据：**绑定可以少绑定，不能自己长新函数**（除了 `@tool` 这种 Python 侧才存在的东西）。
   - 传 Python 回调进 Rust 的唯一写法：`TaskLocals::with_running_loop(py)` + `tokio::scope(locals, into_future(coro))`
   （`Chat.then` 那条路还在用）；**不能只 `into_future`**，否则 tokio 线程上 `get_running_loop()` 直接失败。
-- Rust 扩展状态用 `ctx.state.extension(owner)` 和 `ctx.state.put_extension(owner, data)` 读写。
+- Rust 扩展状态用 `ctx.state.get(key)` 和 `ctx.state.insert(key, value)` 读写。
   V4 会话仍用 `session/state` 下的 `data.tools` 和 `data.hooks` 分开保存工具与扩展状态。
 
 ## 4. 附件与 Files API

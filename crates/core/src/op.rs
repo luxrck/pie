@@ -251,7 +251,7 @@ impl Ctx {
                 pending.push(Request {
                     id,
                     op,
-                    owner: self.owner.clone(),
+                    owner: self.owner().to_owned(),
                     origin: self.call.origin,
                     reply,
                 });
@@ -354,15 +354,6 @@ impl Ctx {
             _ => Err("操作需要宿主执行".into()),
         }
     }
-    pub fn confirm(&self, prompt: impl Into<String>) -> Result<bool, String> {
-        self.immediate(Builtin::Confirm {
-            prompt: prompt.into(),
-            message: None,
-        })?
-        .body()
-        .parse()
-        .map_err(|_| "无效的确认回执".into())
-    }
 }
 
 pub(crate) fn reserved(name: &str) -> bool {
@@ -442,7 +433,14 @@ mod tests {
             Msg::Status { key, .. } | Msg::Tab { key, .. } => tx.send(key).unwrap(),
             _ => panic!(),
         });
-        assert!(ctx.confirm("ok?").unwrap());
+        assert_eq!(
+            ctx.submit("ui/confirm", json!({"prompt":"ok?"}))
+                .unwrap()
+                .ready()
+                .unwrap()
+                .body(),
+            "true"
+        );
         assert_eq!(
             ctx.submit("ui/status", json!({"key":"test"}))
                 .unwrap()

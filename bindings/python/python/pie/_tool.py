@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
+from pathlib import Path
+from typing import NamedTuple
 import asyncio
 import inspect
 import types
@@ -55,6 +58,47 @@ def _render_system_note(note: Callable[..., Any], ctx: dict[str, str]) -> str | 
 
 
 _Handler = Callable[..., Union[_Result, Awaitable[_Result]]]
+
+
+class SessionView(NamedTuple):
+    id: str
+    title: str
+    path: Path
+    cwd: Path
+    model: str
+    reasoning_effort: str
+
+
+class CallInfo(NamedTuple):
+    id: str
+    name: str
+    origin: str
+    depth: int
+
+
+class _State(MutableMapping):
+    """Session-local JSON values. Reassign a modified list or dict to save it."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        self._data[key] = value
+
+    def __delitem__(self, key):
+        del self._data[key]
+
+    def __iter__(self):
+        return iter(self._data.keys())
+
+    def __len__(self):
+        return len(self._data.keys())
+
+    def clear(self):
+        self._data.clear()
 
 
 class SessionProxy:

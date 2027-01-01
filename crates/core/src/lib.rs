@@ -52,7 +52,7 @@ mod sdk;
 pub mod session;
 /// **内部模块**（`pub(crate)`）：会话级状态（工具的长活对象等）。
 mod state;
-pub use state::State;
+pub use state::{State, StateMap};
 /// 工作区与全局数据目录、内容寻址和文件写入。
 pub mod storage;
 pub use config::Config;

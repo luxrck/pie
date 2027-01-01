@@ -426,7 +426,7 @@ impl LlmClient {
         Arc::make_mut(&mut self.http).ui = ui;
         self.files.http = self.http.clone();
     }
-    pub(crate) fn ui(&self) -> &crate::ui::Ui {
+    pub fn ui(&self) -> &crate::ui::Ui {
         &self.http.ui
     }
     /// 换模型 id（SDK 的 `Pie::model()` 用；只改这个客户端实例）。

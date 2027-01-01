@@ -209,8 +209,8 @@ impl ReplArgs {
             _driver.as_deref().unwrap_or(script),
         );
         spec.cwd = Some(ctx.session.cwd.clone());
-        if let Some(path) = ctx.transcript() {
-            // 解释器的 `history()` 读活的 `session.jsonl`（`Ctx::transcript()` 从会话目录派生）
+        if let Some(path) = ctx.session.transcript() {
+            // 解释器的 `history()` 读活的 `session.jsonl`（`SessionView::transcript()` 从会话目录派生）
             spec.env
                 .push(("PIE_TRANSCRIPT".to_string(), path.display().to_string()));
         }
@@ -218,7 +218,7 @@ impl ReplArgs {
         // 靠的是这个目录里有一条 `session/state (runtime)`（driver 写）：
         //   - `PIE_RUN_DIR`：那个目录。按工具注册名隔离 —— 父目录本身唯一，重启接回同一个节点；
         //   - `PIE_PARENT`：宿主会话的逻辑全名（树靠它拼层级）。
-        if let Some(dir) = ctx.session_dir() {
+        if let Some(dir) = ctx.session.dir() {
             spec.env.push((
                 "PIE_RUN_DIR".to_string(),
                 dir.join("children").join(name).display().to_string(),
@@ -231,8 +231,8 @@ impl ReplArgs {
         // 暂存会话首次保存后目录会变，不能一直沿用解释器启动时的路径。
         let payload = json!({
             "code": code,
-            "transcript": ctx.transcript().map(|p| p.display().to_string()),
-            "run_dir": ctx.session_dir().map(|dir| dir.join("children").join(name).display().to_string()),
+            "transcript": ctx.session.transcript().map(|p| p.display().to_string()),
+            "run_dir": ctx.session.dir().map(|dir| dir.join("children").join(name).display().to_string()),
         });
         // 超时与 bash 同一套口径：参数 `timeout_seconds`（模型给的 / 配置注入的默认值）> 缺省；
         // `0` / 负数 = 不限时。
@@ -275,7 +275,7 @@ impl ReplArgs {
             } => ready?,
         };
         let host = guard.as_ref().expect("已启动解释器");
-        let key = ctx.stream_key().to_string();
+        let key = ctx.call.stream_key().to_string();
         let ui = ctx.ui.clone();
         host.on_event(Arc::new(move |value: &serde_json::Value| {
             if value.get("event").and_then(serde_json::Value::as_str) == Some("stream")
@@ -338,7 +338,7 @@ fn format_reply(
             (".png", "image/png")
         };
         match ctx.storage.store(
-            ctx.session_dir(),
+            ctx.session.dir(),
             crate::StoreType::Blob { data: &data, ext },
         ) {
             Ok(path) => {
@@ -922,7 +922,7 @@ for i, line in enumerate(sys.stdin):
         let first = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
         assert_eq!(first.status, Status::Success, "{first:?}");
         let dir = tmp.join("saved");
-        std::fs::rename(ctx.session_dir().unwrap(), &dir).unwrap();
+        std::fs::rename(ctx.session.dir().unwrap(), &dir).unwrap();
         std::fs::write(
             dir.join(crate::entry::FILE),
             concat!(

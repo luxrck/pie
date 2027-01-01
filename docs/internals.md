@@ -174,7 +174,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
     跑得久就 `print`）。
   - `bash`：`collect()` 边读边推（`Streamer`：≥100ms 或 ≥8 KiB 发一次，总量封顶 256 KiB），
     两个 reader（stdout/stderr）各一个 `Streamer`（不抢 `&mut`、不加锁）。
-  - 两者的 key 都是 **`ctx.stream_key()`**：优先 `tool_calls[].id`（`ctx.call.id`，由 `Session` 分发时填），
+  - 两者的 key 都是 **`ctx.call.stream_key()`**：优先 `tool_calls[].id`（`ctx.call.id`，由 `Session` 分发时填），
     没有就退回工具名 —— 同一批里两个同名工具并行时，只有 id 能分开谁是谁。
     TUI 侧（`UiEvent::ToolStream`）先按 cell 的 `id` 配、对不上再退回名字；正文尾部只留 8 KiB。
     工具**结果**也按 id 配回那一行（`Cell::finish_tool`，同名并行以前会配错）。
@@ -184,7 +184,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   （每来一条消息就 append 落盘），路径经 `PIE_TRANSCRIPT` 交给 driver。
   ⚠ 它同时同步进 `user_ns_hidden`（IPython 藏 `exit` / `quit` / `open` 的同一招）→ 不出现在 `%who` 里
   （发现渠道是工具描述）；⚠ 只管**显示**，`history = 5` 照样盖掉它。
-  路径**不存字段**：`Ctx::transcript()` 从 `ctx.session_dir()` 派生（`<会话目录>/session.jsonl`，存在才算）——
+  路径**不存字段**：`ctx.session.transcript()` 从 `ctx.session.dir()` 派生（`<会话目录>/session.jsonl`，存在才算）——
   一份文件、一个真相，两份状态只会对不上。没有会话语境 / 还没写过消息（含未 `save` 的暂存会话）→ `None`
   （不传 `PIE_TRANSCRIPT`，`history()` 返回 `[]`）；fork 子会话给的是它自己的增量文件
   （父前缀在父文件里、`header.fork` 指过去，不替你拼回去）。

@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 fn test_turn(pie: &Pie, max_steps: Option<usize>, parallel: bool) -> Turn {
-    let registry = Arc::new(pie.registry.clone());
+    let registry = pie.registry.clone();
     Turn {
         bus: pie.bus.clone(),
         cancel: pie.cancel.clone(),
@@ -1144,11 +1144,7 @@ async fn sdk_nested_calls_share_defaults_and_keep_distinct_ids() {
             "outer",
             "",
             json!({}),
-            Arc::new(|_, ctx| {
-                Box::pin(
-                    async move { Ok(Output::text(ctx.call("inner", json!({})).await.unwrap())) },
-                )
-            }),
+            Arc::new(|_, ctx| Box::pin(async move { ctx.submit("inner", json!({}))?.await })),
         )
         .dynamic(
             "inner",
@@ -1160,7 +1156,8 @@ async fn sdk_nested_calls_share_defaults_and_keep_distinct_ids() {
                     Ok(Output::text("ok"))
                 })
             }),
-        );
+        )
+        .into();
     let (events, _sub) = collect_tool_events(&pie);
     let result = pie.tool("outer").unwrap().call(json!({})).await.unwrap();
     assert_eq!(result.to_text(), "ok");
@@ -1387,7 +1384,7 @@ async fn clear_window_archives_and_expands_back() {
             &s.config,
             &s.storage,
             s.llm.clone(),
-            s.registry.clone(),
+            (*s.registry).clone(),
         )
         .expect("load");
     assert_eq!(
@@ -1455,7 +1452,7 @@ async fn a_second_clear_window_survives_a_reload() {
             &config,
             &storage(),
             s.llm.clone(),
-            s.registry.clone(),
+            (*s.registry).clone(),
         )
         .expect("load");
     assert_eq!(
@@ -1815,7 +1812,7 @@ fn settle_output_skips_images_when_no_transport_is_available() {
             arguments: "{}".into(),
         },
     };
-    let (previews, files) = s.ctx().settle_output(&call.function.name, &mut out);
+    let (previews, files) = out.settle(&call.function.name, &s.ctx());
     assert_eq!(previews.len(), 1, "关闭模型投递时依然保留图片预览");
     assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
 
@@ -1895,7 +1892,7 @@ fn settle_output_never_inlines_documents() {
             arguments: "{}".into(),
         },
     };
-    let (_, delivered) = s.ctx().settle_output(&call.function.name, &mut out);
+    let (_, delivered) = out.settle(&call.function.name, &s.ctx());
     assert!(delivered.is_empty(), "文档没有内联退路：{delivered:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1946,7 +1943,7 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
             arguments: "{}".into(),
         },
     };
-    let (previews, delivered) = s.ctx().settle_output(&call.function.name, &mut out);
+    let (previews, delivered) = out.settle(&call.function.name, &s.ctx());
     assert_eq!(previews.len(), 1);
     assert_eq!(previews[0].name, "x.png");
     let mut msg = Message::tool_result("c1", "shot", out.to_text());
@@ -2008,7 +2005,7 @@ fn settle_output_retains_local_image_for_request() {
             arguments: "{}".into(),
         },
     };
-    let (_, delivered) = s.ctx().settle_output(&call.function.name, &mut out);
+    let (_, delivered) = out.settle(&call.function.name, &s.ctx());
 
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].bytes().unwrap(), fs::read(&png).unwrap());
@@ -2278,7 +2275,7 @@ fn history_reads_spills_on_demand() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 解释器的 `PIE_TRANSCRIPT` 就是**活的会话文件**（`Ctx::transcript()` 从会话目录派生）：
+/// 解释器的 `PIE_TRANSCRIPT` 就是**活的会话文件**（`SessionView::transcript()` 从会话目录派生）：
 /// 每有条消息就 append，所以“写过消息”就有；“一份文件、一个真相”。
 ///
 /// - 普通（durable）会话：`Some(<会话目录>/session.jsonl)`；
@@ -2292,10 +2289,10 @@ fn repl_transcript_is_the_live_session_file() {
     let config = Config::default();
     let mut s = agent_at(dir.join("s1"), &config, &store, llm(), registry());
     let ctx = Ctx::default().in_session(&s.session.path);
-    assert_eq!(ctx.transcript(), None, "还没写过消息 → 文件都没有");
+    assert_eq!(ctx.session.transcript(), None, "还没写过消息 → 文件都没有");
 
     s.push("第一问");
-    let got = ctx.transcript().expect("该有会话文件");
+    let got = ctx.session.transcript().expect("该有会话文件");
     assert_eq!(got, dir.join("s1").join(crate::entry::FILE));
     let body = std::fs::read_to_string(&got).unwrap();
     assert!(body.contains("第一问"), "{body:?}");
@@ -2304,7 +2301,10 @@ fn repl_transcript_is_the_live_session_file() {
     let mut e = Pie::build(&config, &store, None, llm(), registry());
     e.push("hi");
     assert_eq!(
-        Ctx::default().in_session(&e.session.path).transcript(),
+        Ctx::default()
+            .in_session(&e.session.path)
+            .session
+            .transcript(),
         None
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -4114,10 +4114,12 @@ mod audit_replay {
             name: "same.rs".into(),
             data: Some(data.to_vec()),
         };
-        let msg = pie
-            .ctx()
-            .input_message("compare", vec![input(b"a"), input(b"b"), input(b"a")])
-            .unwrap();
+        let msg = Message::input(
+            &pie.ctx(),
+            "compare",
+            vec![input(b"a"), input(b"b"), input(b"a")],
+        )
+        .unwrap();
         let files = local_files(std::slice::from_ref(&msg));
         assert_eq!(files.len(), 3);
         assert_ne!(files[0].path, files[1].path);
@@ -4128,7 +4130,7 @@ mod audit_replay {
             assert!(file.path.is_file());
         }
         for data in [vec![0], vec![255], vec![1; 256 * 1024 + 1]] {
-            assert!(pie.ctx().input_message("", vec![input(&data)]).is_err());
+            assert!(Message::input(&pie.ctx(), "", vec![input(&data)]).is_err());
         }
     }
 
@@ -4327,19 +4329,18 @@ mod audit_replay {
             name: name.into(),
             data: Some(data.to_vec()),
         };
-        let msg = pie
-            .ctx()
-            .input_message(
-                "",
-                vec![
-                    input("code.rs", b"fn main() {}"),
-                    input(
-                        "image.png",
-                        include_bytes!("../../crates/app/icons/icon.png"),
-                    ),
-                ],
-            )
-            .unwrap();
+        let msg = Message::input(
+            &pie.ctx(),
+            "",
+            vec![
+                input("code.rs", b"fn main() {}"),
+                input(
+                    "image.png",
+                    include_bytes!("../../crates/app/icons/icon.png"),
+                ),
+            ],
+        )
+        .unwrap();
         pie.llm
             .complete(
                 [&msg],
@@ -4703,7 +4704,7 @@ mod audit_replay {
             .unwrap();
         let _state = pie
             .on("step/completed", |_, ctx| {
-                ctx.state.set("last", json!(7));
+                ctx.state.inner.set("last", json!(7));
                 ctx.submit(
                     "thinking/set",
                     serde_json::json!({
@@ -4715,7 +4716,7 @@ mod audit_replay {
             .unwrap();
         let _completed = pie
             .on("turn/completed", move |_, ctx| {
-                let (_, entries) = crate::entry::read(&ctx.transcript().unwrap())?;
+                let (_, entries) = crate::entry::read(&ctx.session.transcript().unwrap())?;
                 tx.send((ctx.config.reasoning_effort.clone(), entries))
                     .unwrap();
                 Ok(())
@@ -4824,25 +4825,27 @@ mod audit_replay {
         let mut pie = case.make("main");
         let path = pie.session.path.clone();
         fs::write(case.1.root.join("report.txt"), "from tool").unwrap();
-        pie.registry = Registry::empty(Default::default()).dynamic(
-            "bash",
-            "mock",
-            json!({}),
-            Arc::new(|_, ctx| {
-                Box::pin(async move {
-                    if ctx.call.id == "one" {
-                        std::future::pending::<()>().await;
-                    }
-                    ctx.state.set("bash", json!(2));
-                    let mut out = Output::text("second");
-                    out.attachments.push(
-                        Attachment::from(ctx.session.path.parent().unwrap().join("report.txt"))
-                            .unwrap(),
-                    );
-                    Ok(out)
-                })
-            }),
-        );
+        pie.registry = Registry::empty(Default::default())
+            .dynamic(
+                "bash",
+                "mock",
+                json!({}),
+                Arc::new(|_, ctx| {
+                    Box::pin(async move {
+                        if ctx.call.id == "one" {
+                            std::future::pending::<()>().await;
+                        }
+                        ctx.state.inner.set("bash", json!(2));
+                        let mut out = Output::text("second");
+                        out.attachments.push(
+                            Attachment::from(ctx.session.path.parent().unwrap().join("report.txt"))
+                                .unwrap(),
+                        );
+                        Ok(out)
+                    })
+                }),
+            )
+            .into();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let _event = pie
             .on("message/completed", move |event, _| {
@@ -5205,7 +5208,7 @@ mod audit_replay {
         assert_eq!(old.config.reasoning_effort, "high");
         assert_eq!(new.config.model, "second");
         assert_eq!(new.config.reasoning_effort, "low");
-        assert!(Arc::ptr_eq(&old.state, &new.state));
+        assert!(Arc::ptr_eq(&old.state.inner, &new.state.inner));
     }
 
     #[test]
@@ -6704,7 +6707,7 @@ async fn notification_backpressure_and_shutdown() {
     .unwrap();
     p.tools(r).unwrap();
     let mut ctx = p.ctx();
-    ctx.owner = "slow".into();
+    ctx.state.owner = "slow".into();
     // Current-thread executor: the reader cannot start until the first await.
     for i in 0..256 {
         ctx.emit("slow/data", json!({"i":i})).unwrap();

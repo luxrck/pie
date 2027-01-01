@@ -2157,7 +2157,7 @@ def test_step_messages_are_request_local(env, tmp_path):
     def observe(ev, ctx):
         if ev["step"] >= 2:
             server.answer = "done"
-        models.append(ctx.session["model"])
+        models.append(ctx.session.model)
         ev["messages"].append({"role": "user", "content": [
             {"type": "text", "text": f"frame {ev['step']}"},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,AAA{ev['step']}"}},
@@ -2216,17 +2216,17 @@ def test_python_tool_can_share_context_with_event_handlers(env):
     @pie.tool
     def probe(ctx: pie.Ctx, command: str) -> str:
         """Check the current model."""
-        ctx.set_extension_state("probe", {"invoked": True})
-        seen.append((ctx.session["model"], ctx.submit("model/set", model="next").state))
+        ctx.state["invoked"] = True
+        seen.append((ctx.session.model, ctx.submit("model/set", model="next").state))
         return command
 
     tools.register(probe)
     session = pie.Session.ephemeral(cfg, llm, tools)
     sub = session.on("model/changed", lambda ev, ctx: seen.append(
-        (ev["current"], ctx.session["model"], ctx.extension_state("probe"))
+        (ev["current"], ctx.session.model, dict(ctx.state))
     ))
     session.turn("test")
-    assert seen == [("test-model", "queued"), ("next", "next", {"invoked": True})]
+    assert seen == [("test-model", "queued"), ("next", "next", {})]
     assert server.requests[1]["model"] == "next"
     assert "ctx" not in probe.parameters["properties"]
     sub.close()
@@ -2241,10 +2241,14 @@ def test_named_registry_exports_events_and_nested_calls(env):
         """Search memories."""
         with pytest.raises(ValueError):
             ctx.emit("turn/completed", {})
-        with pytest.raises(ValueError):
-            ctx.set_extension_state("other", {})
-        ctx.set_extension_state("memory", {"query":query})
-        assert ctx.extension_state("memory") == {"query":query}
+        assert ctx.owner == "memory" and not ctx.is_cancelled()
+        assert ctx.call.depth > 0
+        ctx.state.update(query=query, temp=None)
+        assert ctx.state["temp"] is None
+        del ctx.state["temp"]
+        with pytest.raises(KeyError):
+            del ctx.state["temp"]
+        assert dict(ctx.state) == {"query": query}
         ctx.emit("memory/updated", {"limit": limit})
         return [query, limit]
 
@@ -2259,6 +2263,7 @@ def test_named_registry_exports_events_and_nested_calls(env):
     @memory.on("memory/updated")
     async def changed(ev, ctx):
         await asyncio.sleep(0)
+        assert "query" in ctx.state and ctx.owner == "memory"
         seen.append(ev["limit"])
 
     @memory.on("input/submitted")

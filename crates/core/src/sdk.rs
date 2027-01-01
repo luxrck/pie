@@ -214,7 +214,7 @@ impl Pie {
                 &config,
                 &self.storage,
                 self.llm.clone(),
-                self.registry.clone(),
+                (*self.registry).clone(),
             )
             .map_err(Error::Args)?;
         pie.defaults = self.defaults;
@@ -250,7 +250,7 @@ impl Pie {
             &self.storage,
             None,
             self.llm.clone(),
-            self.registry.clone(),
+            (*self.registry).clone(),
         );
         child.defaults = self.defaults;
         child.upstream = Some(self.cancel.clone());
@@ -336,7 +336,7 @@ impl Pie {
             &self.storage,
             dir.as_deref(),
             self.llm.clone(),
-            self.registry.clone(),
+            (*self.registry).clone(),
         );
         child.defaults = self.defaults;
         if key.is_some() {
@@ -362,10 +362,9 @@ impl Pie {
             }
         }
         if !history.is_empty() {
-            let ctx = child.ctx();
             child
                 .session
-                .inherit(&history, point, &ctx)
+                .inherit(&history, point, &child.storage)
                 .map_err(Error::Args)?;
             child.bus.set_ctx(child.ctx());
         }

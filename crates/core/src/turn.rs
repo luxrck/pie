@@ -316,7 +316,7 @@ impl Turn {
         let mut answer = None;
         if let Some(input) = input {
             let messages = match input {
-                TurnInput::User(text, files) => vec![self.ctx.input_message(&text, files)?],
+                TurnInput::User(text, files) => vec![Message::input(&self.ctx, &text, files)?],
                 TurnInput::Queued(item) => vec![self.queued(item)?],
                 TurnInput::Messages(messages) => messages,
                 TurnInput::Retry => {
@@ -518,23 +518,25 @@ impl Turn {
     }
 
     fn queued(&self, item: PendingInput) -> Result<Message, LlmError> {
-        let mut msg = self
-            .ctx
-            .input_message(&item.text, item.files)
-            .inspect_err(|err| {
-                self.bus.emit(
-                    Topic::InputRemoved,
-                    || json!({"input_id":item.id,"error":err.to_string()}),
-                );
-            })?;
+        let mut msg = Message::input(&self.ctx, &item.text, item.files).inspect_err(|err| {
+            self.bus.emit(
+                Topic::InputRemoved,
+                || json!({"input_id":item.id,"error":err.to_string()}),
+            );
+        })?;
         msg.follow_up = Some(item.mode);
         msg.input_id = Some(item.id);
         Ok(msg)
     }
 }
 
-impl Ctx {
-    pub(crate) fn prepare_files(&self, msgs: &mut [Message]) -> Result<(), LlmError> {
+impl Message {
+    pub(crate) fn prepare_files(
+        config: &crate::Config,
+        storage: &crate::Storage,
+        dir: &Path,
+        msgs: &mut [Message],
+    ) -> Result<(), LlmError> {
         if let Some(m) = msgs
             .iter()
             .find(|m| !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool"))
@@ -550,14 +552,14 @@ impl Ctx {
                         if msg.role != "user" {
                             return Err(LlmError::Protocol("本地附件只允许放在 user 消息".into()));
                         }
-                        file.purpose = file.effective_purpose(&self.config.files);
-                        if file.document() && (!self.config.files.api || file.purpose.is_none()) {
+                        file.purpose = file.effective_purpose(&config.files);
+                        if file.document() && (!config.files.api || file.purpose.is_none()) {
                             return Err(LlmError::Protocol(format!(
                                 "{}：文档需要启用 [files] api 和文档解析",
                                 file.name
                             )));
                         }
-                        self.store_file(file)?;
+                        file.store(storage, dir)?;
                         previews.push(file.preview());
                     }
                 }
@@ -569,11 +571,8 @@ impl Ctx {
         Ok(())
     }
 
-    pub(crate) fn input_message(
-        &self,
-        text: &str,
-        files: Vec<InputFile>,
-    ) -> Result<Message, LlmError> {
+    pub(crate) fn input(ctx: &Ctx, text: &str, files: Vec<InputFile>) -> Result<Message, LlmError> {
+        let config = &ctx.config;
         if files.is_empty() {
             return Ok(Message::user(text));
         }
@@ -581,7 +580,7 @@ impl Ctx {
         let mut metadata = Vec::new();
         for InputFile { name, data } in files {
             let Some(data) = data else {
-                let cwd = self.config.effective_cwd();
+                let cwd = config.effective_cwd();
                 let path = cwd.join(&name);
                 if !Path::new(&name)
                     .components()
@@ -620,24 +619,23 @@ impl Ctx {
                 {
                     return Err(fail("图片损坏或格式与扩展名不符"));
                 }
-                if !self.config.files.api
-                    && (!self.config.files.image_fallback
-                        || data.len() > crate::llm::INLINE_MAX_BYTES)
+                if !config.files.api
+                    && (!config.files.image_fallback || data.len() > crate::llm::INLINE_MAX_BYTES)
                 {
                     return Err(fail("图片需要启用上传或内联且不超过 8 MiB"));
                 }
             } else if file.document() {
-                if !self.config.files.api || self.config.files.purpose == config::DocPurpose::Off {
+                if !config.files.api || config.files.purpose == config::DocPurpose::Off {
                     return Err(fail("文档需要启用 [files] api 和文档解析"));
                 }
             } else {
                 crate::llm::validate_text(&data).map_err(|e| fail(&e.to_string()))?;
             }
-            file.purpose = file.effective_purpose(&self.config.files);
-            file.path = self
+            file.purpose = file.effective_purpose(&config.files);
+            file.path = ctx
                 .storage
                 .store(
-                    Some(&self.session.path),
+                    Some(&ctx.session.path),
                     crate::StoreType::Blob {
                         data: &data,
                         ext: file.suffix(),
@@ -652,53 +650,55 @@ impl Ctx {
             ..Message::user(parts)
         })
     }
-
-    pub(crate) fn store_file(&self, file: &mut Attachment) -> Result<(), LlmError> {
-        if file.name.is_empty() || file.name.contains(['/', '\\']) {
+}
+impl Attachment {
+    pub(crate) fn store(&mut self, storage: &crate::Storage, dir: &Path) -> Result<(), LlmError> {
+        if self.name.is_empty() || self.name.contains(['/', '\\']) {
             return Err(LlmError::Protocol("非法附件名".into()));
         }
-        file.path = self
-            .storage
-            .store(Some(&self.session.path), crate::StoreType::Attachment(file))
-            .map_err(|e| LlmError::Protocol(format!("无法保存附件 {}: {e}", file.name)))?;
+        self.path = storage
+            .store(Some(dir), crate::StoreType::Attachment(self))
+            .map_err(|e| LlmError::Protocol(format!("无法保存附件 {}: {e}", self.name)))?;
         Ok(())
     }
-
-    pub(crate) fn settle_output(
-        &self,
+}
+impl Output {
+    pub(crate) fn settle(
+        &mut self,
         name: &str,
-        out: &mut Output,
+        ctx: &Ctx,
     ) -> (Vec<AttachmentInfo>, Vec<Attachment>) {
-        out.take_attachments(&self.config, name);
+        let config = &ctx.config;
+        self.take_attachments(config, name);
         let mut previews = Vec::new();
-        for mut file in std::mem::take(&mut out.previews) {
+        for mut file in std::mem::take(&mut self.previews) {
             if file.document() {
                 previews.push(AttachmentInfo::document_card(
                     &file.path, &file.mime, file.size,
                 ));
-            } else if self.store_file(&mut file).is_ok() {
+            } else if file.store(&ctx.storage, &ctx.session.path).is_ok() {
                 previews.push(file.preview());
             }
         }
         let mut delivered = Vec::new();
-        for mut file in std::mem::take(&mut out.attachments) {
+        for mut file in std::mem::take(&mut self.attachments) {
             if file.document()
-                && (!self.config.files.api || self.config.files.purpose == config::DocPurpose::Off)
+                && (!config.files.api || config.files.purpose == config::DocPurpose::Off)
             {
                 previews.push(AttachmentInfo::document_card(
                     &file.path, &file.mime, file.size,
                 ));
                 continue;
             }
-            file.purpose = file.effective_purpose(&self.config.files);
-            if let Err(e) = self.store_file(&mut file) {
+            file.purpose = file.effective_purpose(&config.files);
+            if let Err(e) = file.store(&ctx.storage, &ctx.session.path) {
                 crate::notice::warn(e.to_string());
                 continue;
             }
             previews.push(file.preview());
-            if self.config.files.api
+            if config.files.api
                 || (file.mime.starts_with("image/")
-                    && self.config.files.image_fallback
+                    && config.files.image_fallback
                     && file.size <= crate::llm::INLINE_MAX_BYTES as u64)
                 || (!file.document() && !file.mime.starts_with("image/"))
             {
@@ -827,9 +827,9 @@ impl Turn {
 impl Output {
     fn message(mut self, call: &ToolCall, name: &str, ctx: &Ctx) -> Message {
         // 附件和状态由宿主消费，在序列化正文之前取出。
-        let (attachments, parts) = ctx.settle_output(name, &mut self);
+        let (attachments, parts) = self.settle(name, ctx);
         for value in tools::header::take(&mut self.headers, "state") {
-            ctx.state.set(name, value);
+            ctx.state.inner.set(name, value);
         }
         let mut msg = Message::tool_result(&call.id, name, self.to_text());
         msg.status = Some(self.status);

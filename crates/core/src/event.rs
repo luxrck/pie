@@ -67,7 +67,7 @@ impl ListenerDef {
         ev: &mut Event,
         mut ctx: Ctx,
     ) -> Result<Result<(), String>, Box<dyn std::any::Any + Send>> {
-        ctx.owner.clone_from(&self.owner);
+        ctx.state.owner.clone_from(&self.owner);
         ctx.call.name.clone_from(&self.owner);
         ctx.call.origin = "extension";
         std::panic::AssertUnwindSafe(async { (self.run)(ev, ctx).await })
@@ -152,7 +152,7 @@ impl Ctx {
             return Err("会话已关闭".into());
         }
         let (domain, key) = name.split_once('/').ok_or("事件需要命名空间")?;
-        if domain != self.owner
+        if domain != self.owner()
             || crate::op::reserved(domain)
             || !crate::tools::valid_tool_name(key)
             || !data.is_object()
