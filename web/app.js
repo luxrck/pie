@@ -946,7 +946,9 @@ function attach(items) {
 function localFiles(files) {
   attach(Array.from(files, (file) => ({ file, name: file.name, size: file.size })));
 }
+$('browse').onclick = () => $('picker').click();
 $('picker').onchange = () => {
+  if (!$('picker').files.length) return;
   localFiles($('picker').files);
   $('picker').value = '';
 };
@@ -1821,7 +1823,8 @@ function controls() {
   const folder = s?.cwd?.split(/[\\/]/).filter(Boolean).pop() || s?.cwd || '工作目录';
   $('cwd').querySelector('span').textContent = folder;
   $('cwd').title = s?.cwd || '工作目录';
-  $('cwd').hidden = !!path || (!!desktop && devices.mobile && !devices.selected);
+  $('cwd').hidden = !!path || devices.mobile;
+  $('browse').hidden = !!path || !devices.mobile;
   const follow = busy && !commands.isCommand() && !path;
   const running = follow && !staged().length && !$('input').value.trim();
   const steer = followMode(s) === 'steer';
@@ -1844,6 +1847,7 @@ function controls() {
     $(key).disabled = busy || !!s?.sending || connecting || commands.inAgent();
   for (const key of ['new', 'search', 'tasks']) $(key).disabled = connecting;
   $('add').disabled = connecting || commands.inAgent();
+  $('browse').disabled = $('add').disabled || !!(s?.sending || s?.pendingInput);
 }
 function resizeInput() {
   const el = $('input');
@@ -2039,7 +2043,7 @@ async function chooseDirectory() {
   }
   if (desktop && !devices.selected && !devices.mobile)
     return pick(await desktop.invoke('choose_directory', { cwd }));
-  const anchor = $('cwd'),
+  const anchor = devices.mobile ? $('add') : $('cwd'),
     box = panel('工作目录', anchor);
   const field = node('input');
   field.value = cwd;
@@ -2363,8 +2367,11 @@ if (!devices.mobile) {
 }
 $('add').onclick = () =>
   menu($('add'), [
-    ['添加文件或图片', () => $('picker').click(), 'clip'],
-    ['添加工作区文件', workspace, 'folder'],
+    ...(!devices.mobile ? [['添加文件或图片', () => $('picker').click(), 'clip']] : []),
+    ['添加工作区文件', workspace, 'doc'],
+    ...(devices.mobile && (!desktop || devices.selected) && !$('cwd').disabled
+      ? [['切换工作目录', chooseDirectory, 'folder', $('cwd').title]]
+      : []),
     [
       '插入代码块',
       () => {

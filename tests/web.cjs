@@ -1018,6 +1018,18 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(await mac.locator('footer #theme').count(), 1);
   assert.ok(await phone.locator('#toolbar #theme').isHidden());
   assert.equal(await phone.locator('#cwd').isVisible(), false);
+  assert.ok(await mac.isHidden('#browse'));
+  const add = await phone.locator('#add').boundingBox();
+  const browse = await phone.locator('#browse').boundingBox();
+  assert.deepEqual(browse, { ...add, x: add.x + add.width });
+  const choose = async () => {
+    const picker = phone.waitForEvent('filechooser');
+    await phone.tap('#browse');
+    return picker;
+  };
+  await (await choose()).setFiles([]);
+  assert.equal(await phone.locator('#files .attachment').count(), 0);
+  assert.equal(await phone.evaluate(() => !!current), false);
   // WKWebView may shrink the visual viewport and pan the root independently.
   await phone.evaluate(() => {
     const vv = window.visualViewport;
@@ -1175,11 +1187,13 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.fill('#input', 'phone draft');
   await phone.click('#host');
   assert.equal(await phone.locator('.device-list .device-status.online').count(), 2);
+  assert.equal(await phone.locator('.device-item[data-id=""] small').innerText(), '本机');
+  assert.equal(await phone.locator('.device-item:not([data-id=""]) small').count(), 0);
   assert.equal(await phone.locator('#device .device-status.online').count(), 1);
   assert.ok(await phone.isVisible('#host .device-status.online'));
   await phone.locator('.device-row').nth(1).click();
   await phone.waitForSelector('.session');
-  assert.equal(await phone.locator('#cwd').isVisible(), true);
+  assert.ok(await phone.isHidden('#cwd'));
   const width = (await phone.locator('aside').boundingBox()).width;
   assert.ok(width > 270 && width < 330);
   const touch = await phone.context().newCDPSession(phone);
@@ -1194,6 +1208,16 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     await touch.send('Input.dispatchTouchEvent', { type, touchPoints: x ? [{ x, y: 360 }] : [] });
   }
   await phone.waitForSelector('body.fold');
+  const picker = await choose();
+  assert.ok(picker.isMultiple());
+  await picker.setFiles({ name: 'local.txt', mimeType: 'text/plain', buffer: Buffer.from('draft') });
+  await phone.getByRole('button', { name: '移除 local.txt' }).tap();
+  await phone.tap('#add');
+  await phone.getByRole('button', { name: /切换工作目录/ }).tap();
+  assert.equal(await phone.inputValue('#panel input[aria-label="工作目录"]'),
+    await phone.evaluate(() => (current || defaults).cwd));
+  await phone.keyboard.press('Escape');
+  await phone.waitForSelector('#panel', { state: 'hidden' });
   await phone.tap('#sidebar');
   await phone.locator('footer #theme').waitFor();
   assert.equal(await phone.locator('footer button:visible').count(), 2);
@@ -1275,6 +1299,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(await phone.locator('.sorting').count(), 1);
   await finger('touchEnd');
   assert.deepEqual(await deviceIds(), [remote, '']);
+  assert.equal(await deviceRows.nth(1).locator('small').innerText(), '本机');
   await phone.keyboard.press('Escape');
   await phone.waitForSelector('#panel', { state: 'hidden' });
   await phone.tap('#host');

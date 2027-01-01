@@ -2229,6 +2229,15 @@ dialog.popover {
   min-width: 0;
   -webkit-touch-callout: none;
 }
+.device-item .device-row span {
+  flex: 0 1 auto;
+}
+.device-item .device-row small {
+  margin-left: -6px;
+}
+.device-item .device-row .check {
+  margin-left: auto;
+}
 .device-item .icon {
   position: static;
   flex: none;
@@ -2472,15 +2481,17 @@ dialog.popover {
     padding-top: 12px;
   }
   .mobile .controls {
-    margin-left: -9px;
+    margin-left: -12px;
     gap: 0;
   }
   .mobile .controls .icon,
-  .mobile .controls #cwd,
   .mobile .controls #model {
     min-width: 40px;
-    height: 42px;
+    height: 44px;
     color: var(--ink);
+  }
+  .mobile .controls :is(#add, #browse) {
+    width: 44px;
   }
   .mobile .controls #context {
     color: #32bd5d;

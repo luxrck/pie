@@ -293,10 +293,12 @@ const devices = (() => {
         row.dataset.id = id;
         const b = button('', () => !menu.open && switchTo(id));
         b.className = 'device-row';
-        b.setAttribute('aria-label', d.name + '，' + status(d));
+        const here = !id && d.name !== '本机';
+        b.setAttribute('aria-label', d.name + (here ? '，本机' : '') + '，' + status(d));
         b.setAttribute('aria-pressed', id === selected);
         b.setAttribute('aria-disabled', !d.online);
         b.append(badge(d), node('span', d.name));
+        if (here) b.append(node('small', '本机'));
         if (id === selected) b.append(icon('check'));
         if (id) {
           b.setAttribute('aria-haspopup', 'dialog');
