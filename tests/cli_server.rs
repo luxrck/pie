@@ -617,6 +617,10 @@ fn delete_removes_the_session_and_respects_leases() {
     let id = owner.call("session/new", json!({}))["session_id"].clone();
     let key = json!({"session_id":id});
     owner.call("session/rename", json!({"session_id":id,"title":"Keep me"}));
+    assert_eq!(
+        peer.call("session/list", json!({}))["sessions"][0]["title"],
+        "Keep me"
+    );
     owner.call("session/pin", key.clone());
     assert_eq!(
         peer.call("session/list", json!({}))["sessions"][0]["pinned"],

@@ -85,7 +85,21 @@ pub fn run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let builder = tauri::Builder::default().manage(Server::default());
     #[cfg(target_os = "ios")]
-    let builder = builder.invoke_handler(tauri::generate_handler![connect, send, pair_input]);
+    let builder = builder
+        .setup(|app| {
+            unsafe extern "C" {
+                fn pie_keyboard(view: *mut std::ffi::c_void);
+            }
+            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .with_input_accessory_view_builder(|_| None)
+                .build()?
+                .with_webview(|platform| {
+                    // SAFETY: Tauri supplies the live WKWebView on the main thread.
+                    unsafe { pie_keyboard(platform.inner().cast()) }
+                })?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![connect, send, pair_input]);
     #[cfg(not(target_os = "ios"))]
     let builder = builder.invoke_handler(tauri::generate_handler![connect, send]);
     builder.run(tauri::generate_context!()).expect("启动 Pie");

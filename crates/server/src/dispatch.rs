@@ -287,6 +287,8 @@ impl Connection {
                 if let Some(live) = sessions.get(sid) {
                     let mut s = live.idle()?;
                     s.rename(title)?;
+                    // Other devices can list this session without attaching to its live view.
+                    s.save()?;
                     let mut view = live.view.lock_ok();
                     view.refresh(&s);
                     return Ok(Some(if view.clients.contains_key(&client) {

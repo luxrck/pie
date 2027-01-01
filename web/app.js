@@ -143,6 +143,11 @@ if (devices.mobile) {
   });
   paths.sidebarClosed = 'M3 7H21M3 15H15';
   const viewport = window.visualViewport;
+  const scroll = $('scroll');
+  // Keep the conversation pinned through every frame of a keyboard resize.
+  new ResizeObserver(() => {
+    if (!scroll.hidden && $('bottom').hidden) scroll.scrollTop = scroll.scrollHeight;
+  }).observe(document.body);
   let fitting = false;
   let lastHeight, lastWidth;
   const fit = () => {
@@ -156,7 +161,6 @@ if (devices.mobile) {
       fitting = false;
       if (viewport.scale !== 1) return;
       const body = document.body;
-      const scroll = $('scroll');
       const follow = !scroll.hidden && nearBottom(scroll);
       // Some WebViews report the keyboard in one jump. Follow continuous
       // resize events directly instead of restarting a transition every frame.
@@ -169,6 +173,7 @@ if (devices.mobile) {
       body.style.setProperty('--viewport-height', viewport.height + 'px');
       body.classList.toggle('keyboard', document.documentElement.clientHeight - viewport.height > 100);
       if (follow) scroll.scrollTop = scroll.scrollHeight;
+      if (document.activeElement === $('rename')) $('rename').scrollIntoView({ block: 'nearest' });
     });
   };
   viewport?.addEventListener('resize', fit);
@@ -697,6 +702,9 @@ function sidebar(animate = false) {
     ];
     row.append(b);
     if (devices.mobile) {
+      const edit = iconButton('write', '重命名', () => rename(id, b));
+      edit.disabled = busy;
+      actions.splice(1, 0, edit);
       row.toggleAttribute('data-pinned', !!entry.pinned);
       b.removeAttribute('title');
       b.ondblclick = null;
@@ -1873,6 +1881,8 @@ function placeMenu(anchor, el = $('panel')) {
   el.style.maxHeight = Math.min(innerHeight * 0.8, Math.max(innerHeight - rect.bottom, rect.top) - 14) + 'px';
   const popover = ui.popover.create({
     el, targetEl: anchor, backdrop: false, closeByOutsideClick: false,
+    verticalPosition: el.classList.contains('session-menu') && rect.bottom + el.offsetHeight + 14 < innerHeight
+      ? 'bottom' : 'auto',
     animate: !motion.matches && !document.body.classList.contains('windows'),
   });
   popover.open();
@@ -2043,6 +2053,7 @@ function rename(id, label) {
   field.hidden = false;
   field.focus({ preventScroll: true });
   field.select();
+  if (devices.mobile) field.scrollIntoView({ block: 'nearest' });
   field.onblur = endRename;
   field.onkeydown = action(async (e) => {
     if (imeBusy(e)) return;

@@ -95,11 +95,21 @@
 .mobile.fold #toolbar #new {
   margin-left: auto;
 }
-.mobile .session {
+.mobile :is(#sessions, #panel.session-menu),
+.mobile :is(#sessions, #panel.session-menu) :not(input) {
+  -webkit-user-select: none;
+  user-select: none;
   -webkit-touch-callout: none;
 }
 .mobile #panel.session-menu {
   width: min(228px, 80vw);
+}
+.mobile .session #rename {
+  height: 36px;
+  font-size: 16px;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
 }
 .mobile #panel.session-menu button {
   justify-content: space-between;
@@ -404,7 +414,7 @@ nav {
   gap: 0;
   padding: 0;
 }
-.session:hover {
+body:not(.mobile) .session:hover {
   background: var(--divider);
 }
 .session.selected {
@@ -2296,11 +2306,11 @@ dialog.popover {
   .mobile.keyboard {
     --safe-bottom: 8px;
   }
-  body.mobile.keyboard-step:has(#welcome:not([hidden])):not(:has(dialog[open])) {
-    transition: height 320ms cubic-bezier(.21, .75, .2, 1);
+  body.mobile.keyboard-step:not(:has(dialog[open])) {
+    transition: height 250ms cubic-bezier(.25, .6, .3, 1);
   }
-  .mobile.keyboard-step:has(#welcome:not([hidden])) #dock {
-    transition: margin-bottom 320ms cubic-bezier(.21, .75, .2, 1);
+  .mobile.keyboard-step:not(:has(dialog[open])) #dock {
+    transition: margin-bottom 250ms cubic-bezier(.25, .6, .3, 1);
   }
   .mobile main {
     position: relative;
@@ -2378,7 +2388,7 @@ dialog.popover {
   }
   .mobile #welcome {
     padding: 12px;
-    transition: scale 320ms cubic-bezier(.21, .75, .2, 1);
+    transition: scale 250ms cubic-bezier(.25, .6, .3, 1);
   }
   .mobile.keyboard #welcome {
     scale: .92;

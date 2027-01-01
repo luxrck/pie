@@ -188,6 +188,25 @@ test('Framework7 keeps the mobile toolbar fixed while the keyboard and push pane
   });
   await page.waitForFunction(() => document.body.offsetHeight === 810);
   await page.waitForFunction(() => getComputedStyle($('welcome')).scale === 'none');
+  // A long conversation follows the composer only when already at the end.
+  await page.evaluate(() => {
+    $('welcome').hidden = true;
+    $('feed').style.height = '2000px';
+    $('scroll').scrollTop = $('scroll').scrollHeight;
+    updateBottom();
+    Object.defineProperty(visualViewport, 'height', { value: 406, configurable: true });
+    visualViewport.dispatchEvent(new Event('resize'));
+  });
+  await page.waitForFunction(() => document.body.offsetHeight === 406);
+  assert.ok(await page.evaluate(() => nearBottom($('scroll'))));
+  await page.evaluate(() => {
+    $('scroll').scrollTop = 200;
+    updateBottom();
+    delete visualViewport.height;
+    visualViewport.dispatchEvent(new Event('resize'));
+  });
+  await page.waitForFunction(() => document.body.offsetHeight === 810);
+  assert.equal(await page.evaluate(() => $('scroll').scrollTop), 200);
   await page.tap('#sidebar');
   assert.ok(await page.isVisible('#sidebar'));
   await page.waitForFunction(() => {
@@ -1137,8 +1156,19 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   });
   await phone.waitForSelector('#panel.session-menu[open]');
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  assert.deepEqual(await phone.locator('#details button').allTextContents(), ['置顶', '派生新会话', '删除']);
+  assert.deepEqual(await phone.locator('#details button').allTextContents(), ['置顶', '重命名', '派生新会话', '删除']);
+  assert.equal(await phone.evaluate(() => String(getSelection())), '');
+  assert.equal(await first.locator('span').first().evaluate(el => getComputedStyle(el).userSelect), 'none');
   assert.ok(await phone.locator('#history:not([inert])').isVisible());
+  await phone.getByRole('button', { name: '重命名', exact: true }).tap();
+  await phone.waitForSelector('.session #rename:focus');
+  assert.equal(await phone.inputValue('#rename'), await first.locator('button').textContent());
+  await phone.fill('#rename', '手机重命名');
+  await phone.keyboard.press('Enter');
+  await phone.getByRole('button', { name: '手机重命名', exact: true }).waitFor();
+  await mac.waitForFunction(() => document.getElementById('title').textContent === '手机重命名');
+  assert.ok(await phone.locator('#history:not([inert])').isVisible());
+  await first.getByRole('button').click({ button: 'right' });
   await phone.getByRole('button', { name: '置顶', exact: true }).tap();
   await phone.waitForSelector('.session[data-pinned]');
   await first.getByRole('button').click({ button: 'right' });

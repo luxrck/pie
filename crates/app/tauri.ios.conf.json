@@ -1,5 +1,5 @@
 {
   "app": {
-    "windows": [{ "title": "Pie" }]
+    "windows": [{ "title": "Pie", "create": false }]
   }
 }
