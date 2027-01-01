@@ -31,7 +31,7 @@ cargo build -p pie -p pie-app
 ./target/debug/pie app --tools core,exec,task
 ```
 
-安装后可用 `pie app` 或直接运行 `pie-app`。两种入口都支持 `--tools`，例如 `pie app --tools read,edit` 启动的服务是 `pie --tools read,edit server --app`。省略时沿用配置文件的 `[expose]` 中的 `tools`、`mcp` 和默认值，传入 `--tools ""` 则禁用全部工具。该选项只对本次启动生效。
+安装后可用 `pie app` 或直接运行 `pie-app`。两种入口都支持 `--tools`，例如 `pie app --tools read,edit` 启动的服务是 `pie --tools read,edit server --app`。省略时沿用配置文件的 `[use]` 中的 `tools`、`mcp` 和默认值，传入 `--tools ""` 则禁用全部工具。该选项只对本次启动生效。
 
 - `pie app` 先查找与 `pie` 同目录的 `pie-app`，再查找 `PATH`。
 - 桌面端优先使用 `PIE_BIN` 指定的服务端。通过 `pie app` 启动时，若未设置该变量，启动器会将其设为当前 `pie` 的绝对路径。

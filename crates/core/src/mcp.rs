@@ -193,8 +193,7 @@ impl Endpoint {
             McpSource::Local(_) => {
                 let ctx = ctx.ok_or("本地 MCP 需要会话")?;
                 let mut config = (*ctx.config).clone();
-                config.expose = Default::default();
-                config.mcp.spec = None;
+                config.r#use = Default::default();
                 let llm = crate::llm::LlmClient::new(&config).map_err(|e| e.to_string())?;
                 let registry = self.local.clone().ok_or("缺少本地 MCP 扩展")?;
                 let server = Mcp {
@@ -323,12 +322,12 @@ fn output(ctx: &Ctx, reply: CallToolResult) -> OpResult {
 pub fn install(mut registry: Registry, config: &Config) -> Result<Registry, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if config.expose.mcp.is_empty() {
+    if config.r#use.mcp.is_empty() {
         return Ok(registry);
     }
     let original = registry.clone();
     let mut seen = std::collections::HashSet::new();
-    for source in &config.expose.mcp {
+    for source in &config.r#use.mcp {
         let name = match source {
             McpSource::Local(n)
             | McpSource::Stdio { name: n, .. }
@@ -421,7 +420,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.merge(ext).unwrap();
         let mut config = Config::default();
-        config.expose.mcp.push(McpSource::Local("fixture".into()));
+        config.r#use.mcp.push(McpSource::Local("fixture".into()));
         let registry = install(registry, &config).unwrap();
         let ctx = Ctx {
             cancel: Some(Cancel::new()),

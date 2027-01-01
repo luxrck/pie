@@ -183,13 +183,18 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
-    /// 启动 stdio MCP 服务，默认按 [mcp].spec 导出
+    /// 启动所选扩展的 stdio MCP 服务
     Mcp {
-        /// 列出扩展及启用数量，指定扩展时列出工具和启用状态
+        /// 列出扩展和工具数量，指定扩展时列出工具名
         #[arg(long)]
         list: bool,
         /// 扩展名，如 cu。多个名称用逗号分隔
-        #[arg(value_name = "EXTENSIONS", value_delimiter = ',', num_args = 1)]
+        #[arg(
+            value_name = "EXTENSIONS",
+            required_unless_present = "list",
+            value_delimiter = ',',
+            num_args = 1
+        )]
         extensions: Vec<String>,
     },
     /// 启动 JSON-RPC 服务，默认走 stdio，指定端口时启动本机 Web 服务
@@ -530,27 +535,33 @@ fn build_registry(
     let registry = Registry::builtins(config.tool_defaults());
     // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
     let registry = pie::extensions::install_tools(registry, &storage.extension_dirs());
-    if let Some(Cmd::Mcp { extensions, list }) = &cli.command {
+    if let Some(Cmd::Mcp { extensions, .. }) = &cli.command {
         for name in extensions {
             if !pie::tools::valid_tool_name(name) {
                 return Err(format!("无效的 MCP 扩展名 {name:?}"));
             }
         }
-        // Only load structured CU operations. Model tool selections never authorize MCP.
-        let patterns: Vec<_> = extensions.iter().map(|s| format!("{s}/*")).collect();
-        let load = if patterns.is_empty() {
-            config.mcp.spec.as_deref()
+        let mut registry = if extensions.is_empty() || extensions.iter().any(|name| name == "cu") {
+            pie_cu::tool::mcp(registry)?
         } else {
-            Some(patterns.as_slice())
+            registry
         };
-        let mut registry = pie_cu::tool::for_spec(registry, None, load)?;
         registry.filter("tool", &[])?;
-        if !patterns.is_empty() || (!list && config.mcp.spec.is_none()) {
+        if !extensions.is_empty() {
+            let patterns: Vec<_> = extensions.iter().map(|s| format!("{s}/*")).collect();
             registry.filter("mcp", &patterns)?;
+            for name in extensions {
+                if !registry
+                    .operations()
+                    .any(|op| op.owner == *name && op.exports.contains_key("mcp"))
+                {
+                    return Err(format!("扩展 {name} 没有声明 MCP 工具"));
+                }
+            }
         }
         return Ok(registry);
     }
-    // 工具清单：`--tools`（命令行）> 配置 `[expose] tools` > 默认集。
+    // 工具清单：`--tools`（命令行）> 配置 `[use] tools` > 默认集。
     let spec = effective_spec(cli.tools.as_deref(), config);
     if cli.tools.is_some() {
         return pie_cu::tool::from_spec(spec.as_deref(), registry);
@@ -558,11 +569,11 @@ fn build_registry(
     let registry = pie_cu::tool::configured(registry, spec.as_deref(), config)?;
     // 配置里的清单是**静态**的：不认识的 token 会按 `--tools` 语法落进 shell 子命令白名单
     // （`["core","tsak"]` 静默变成「只有受限 bash、只许 tsak」）→ 拼错得看得见。
-    if let Some(tokens) = config.expose.tools.as_deref() {
+    if let Some(tokens) = config.r#use.tools.as_deref() {
         let unknown = pie::tools::unknown_spec_tokens(tokens, &registry);
         if !unknown.is_empty() {
             pie::notice::warn(format!(
-                "配置里的 `[expose] tools` 有认不出的名字：{}（按 shell 子命令白名单处理；\
+                "配置里的 `[use] tools` 有认不出的名字：{}（按 shell 子命令白名单处理；\
                  拼错了就改掉，只想用默认那几件就写 `core`）",
                 unknown.join(", ")
             ));
@@ -571,53 +582,27 @@ fn build_registry(
     pie::mcp::install(tools_from_spec(spec.as_deref(), registry)?, config)
 }
 
-fn list_mcp(
-    mut registry: Registry,
-    extensions: &[String],
-    config: &config::Config,
-) -> Result<(), String> {
-    let mut enabled = registry.clone();
-    if let Some(spec) = &config.mcp.spec {
-        enabled.filter("mcp", spec)?;
-    } else if extensions.is_empty() {
-        enabled.filter("mcp", &[])?;
-    }
-    // CU is loaded on demand. Discover it for the inventory without enabling it.
-    if extensions.is_empty() {
-        registry = pie_cu::tool::for_spec(registry, None, Some(&["cu/*".into()]))?;
-    }
+fn list_mcp(registry: &Registry, details: bool) {
     let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
     for op in registry.operations() {
         if let Some(name) = op.alias("mcp") {
-            let alias = enabled.operation(op.name()).and_then(|r| r.alias("mcp"));
-            groups
-                .entry(op.owner.as_str())
-                .or_default()
-                .push((name, alias));
+            groups.entry(op.owner.as_str()).or_default().push(name);
         }
     }
-    if extensions.is_empty() {
-        println!("{:<24} {:>6} {:>8}", "EXTENSION", "TOOLS", "ENABLED");
+    if details {
+        println!("{:<20} TOOL", "EXTENSION");
+        for (owner, tools) in groups {
+            for name in tools {
+                println!("{owner:<20} {name}");
+            }
+        }
+    } else {
+        println!("{:<24} {:>6}", "EXTENSION", "TOOLS");
         for (owner, tools) in &groups {
-            let count = tools.iter().filter(|(_, alias)| alias.is_some()).count();
-            println!("{owner:<24} {:>6} {count:>8}", tools.len());
+            println!("{owner:<24} {:>6}", tools.len());
         }
         println!("共 {} 个扩展", groups.len());
-    } else {
-        for name in extensions {
-            if !groups.contains_key(name.as_str()) {
-                return Err(format!("扩展 {name} 没有声明 MCP 工具"));
-            }
-        }
-        println!("{:<20} {:<32} ENABLED", "EXTENSION", "TOOL");
-        for (owner, tools) in groups {
-            for (name, alias) in tools {
-                let status = if alias.is_some() { "yes" } else { "no" };
-                println!("{owner:<20} {:<32} {status}", alias.unwrap_or(name));
-            }
-        }
     }
-    Ok(())
 }
 
 async fn run(cli: Cli) -> i32 {
@@ -663,7 +648,7 @@ async fn run(cli: Cli) -> i32 {
     }) = &cli.command
     {
         return match build_registry(&config, &storage, &cli)
-            .and_then(|registry| list_mcp(registry, extensions, &config))
+            .map(|registry| list_mcp(&registry, !extensions.is_empty()))
         {
             Ok(()) => 0,
             Err(e) => {
@@ -697,29 +682,11 @@ async fn run(cli: Cli) -> i32 {
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
             Cmd::Setup { global } => setup_main(&storage, cli.config.as_deref(), *global),
-            Cmd::Mcp { extensions, .. } => {
+            Cmd::Mcp { .. } => {
                 let open = || -> Result<Pie, String> {
                     let registry = build_registry(&config, &storage, &cli)?;
                     let client = LlmClient::new(&config).map_err(|e| e.to_string())?;
-                    let pie = pie::Attach::Temp.open(
-                        pie::Host::Inline,
-                        &config,
-                        &storage,
-                        client,
-                        registry,
-                    )?;
-                    for name in extensions {
-                        if !pie
-                            .registry
-                            .operations()
-                            .any(|op| op.owner == *name && op.exports.contains_key("mcp"))
-                        {
-                            return Err(format!(
-                                "扩展 {name} 没有可用的 MCP 出口，请检查扩展和 [mcp].spec"
-                            ));
-                        }
-                    }
-                    Ok(pie)
+                    pie::Attach::Temp.open(pie::Host::Inline, &config, &storage, client, registry)
                 };
                 let pie = match open() {
                     Ok(pie) => pie,
@@ -1160,13 +1127,13 @@ fn resolve_workspace(cli: &Cli) -> Result<Option<std::path::PathBuf>, String> {
     Ok(None)
 }
 
-/// 生效的工具清单：`--tools`（命令行）> 配置 `[expose] tools` > 都不给（`None` = 默认集）。
+/// 生效的工具清单：`--tools`（命令行）> 配置 `[use] tools` > 都不给（`None` = 默认集）。
 ///
 /// `Some("")`（配置里 `tools = []`）是「一个工具都不装」，不能被当成「没写」。
 fn effective_spec(cli_tools: Option<&str>, config: &config::Config) -> Option<String> {
     match cli_tools {
         Some(spec) => Some(spec.to_string()),
-        None => config.expose.spec(),
+        None => config.r#use.tool_spec(),
     }
 }
 
@@ -1666,7 +1633,7 @@ mod tests {
 
     #[test]
     fn mcp_client_selection_does_not_enable_the_server_or_cu_repl() {
-        let config: config::Config = toml::from_str("[expose]\ntools = []\nmcp = ['cu']").unwrap();
+        let config: config::Config = toml::from_str("[use]\ntools = []\nmcp = ['cu']").unwrap();
         let storage = pie::Storage::at(
             std::env::temp_dir().join(format!("pie-mcp-selection-{}", std::process::id())),
         );
@@ -1675,12 +1642,11 @@ mod tests {
         assert!(registry.get("cu__windows").is_some());
         assert!(registry.get("cu").is_none());
         assert!(registry.operation("cu/run").is_none());
-        let server = build_registry(&config, &storage, &cli(&["mcp"])).unwrap();
-        assert!(!server.operations().any(|r| r.alias("mcp").is_some()));
+        assert!(Cli::try_parse_from(["pie", "mcp"]).is_err());
         let tools = build_registry(&config, &storage, &cli(&["--tools", "read"])).unwrap();
         assert_eq!(tools.names(), ["read"]);
         let bad: config::Config = toml::from_str(
-            "[expose]\nmcp = [{ name = 'bad', command = 'pie-command-does-not-exist' }]",
+            "[use]\nmcp = [{ name = 'bad', command = 'pie-command-does-not-exist' }]",
         )
         .unwrap();
         assert!(build_registry(&bad, &storage, &cli(&["mcp", "--list"])).is_ok());
@@ -1708,12 +1674,12 @@ mod tests {
         );
     }
 
-    /// 工具清单的优先级：`--tools` > 配置 `[expose] tools` > 默认集（都不给）；
+    /// 工具清单的优先级：`--tools` > 配置 `[use] tools` > 默认集（都不给）；
     /// `tools = []` 是「一个都不装」，与「不写」不是一回事。
     #[test]
     fn tool_spec_prefers_cli_then_config() {
         let config: config::Config =
-            toml::from_str("[expose]\ntools = [\"core\", \"task\"]\n").unwrap();
+            toml::from_str("[use]\ntools = [\"core\", \"task\"]\n").unwrap();
         assert_eq!(
             effective_spec(Some("read"), &config).as_deref(),
             Some("read"),
@@ -1730,7 +1696,7 @@ mod tests {
             "都不给 = 默认集"
         );
 
-        let empty: config::Config = toml::from_str("[expose]\ntools = []\n").unwrap();
+        let empty: config::Config = toml::from_str("[use]\ntools = []\n").unwrap();
         assert_eq!(
             effective_spec(None, &empty).as_deref(),
             Some(""),

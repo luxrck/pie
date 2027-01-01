@@ -243,7 +243,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Result<Registr
     }
 }
 
-/// 配置里 `expose.tools` 的**未知 token**（拼错的工具名）。
+/// 配置里 `use.tools` 的**未知 token**（拼错的工具名）。
 ///
 /// `--tools` 的语法里，不认识的名字 = shell 子命令白名单（隐式启用受限 bash）—— 那是交互
 /// 写命令行时的本意；可配置却是**静态**的：`["core","tsak"]` 静默变成「只有受限 bash、只许
@@ -465,7 +465,7 @@ mod tests {
         );
     }
 
-    /// 配置里 `expose.tools` 的未知 token：认识的名字不报，认不出的挤出来（按出现顺序、去重）。
+    /// 配置里 `use.tools` 的未知 token：认识的名字不报，认不出的挤出来（按出现顺序、去重）。
     /// `--tools` 的语法会把不认识的名字当成 shell 子命令白名单 —— 配置里拼错就是静默变受限。
     #[test]
     fn unknown_spec_tokens_flags_typos_only() {

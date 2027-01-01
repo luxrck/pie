@@ -205,17 +205,9 @@ pub(crate) fn selected_tools(
         Ok(())
     })?;
     if let Some(spec) = spec {
-        let mut selected = pie_cu::tool::for_spec(registry, Some(spec), config.mcp.spec.as_deref())
-            .and_then(|r| pie::tools::tools_from_spec(Some(spec), r))
-            .map_err(PyValueError::new_err)?;
-        if let Some(exports) = &config.mcp.spec {
-            selected
-                .filter("mcp", exports)
-                .map_err(PyValueError::new_err)?;
-        }
-        return Ok(selected);
+        return pie_cu::tool::from_spec(Some(spec), registry).map_err(PyValueError::new_err);
     }
-    let spec = config.expose.spec();
+    let spec = config.r#use.tool_spec();
     let registry = pie_cu::tool::configured(registry, spec.as_deref(), config)
         .and_then(|registry| pie::tools::tools_from_spec(spec.as_deref(), registry))
         .map_err(PyValueError::new_err)?;

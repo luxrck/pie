@@ -301,7 +301,7 @@ L1 直接收（schema 自己在 `--schema` 里声明，值就在 `args` 里）�
 
 ### 7.4 工具级配置 `[tools.defaults.<name>]`：两条路，别混
 
-> 每工具的默认参数住在 `config.toml` 的 **`[tools]`** 段的 `defaults` 下（`parallel` 控制同批是否并发）。工具清单写在 `[expose]` 的 `tools` 中。老写法 `[tools.<name>]` 仍认：加载时搬到 `defaults` 下并发一条 warn。
+> 每工具的默认参数住在 `config.toml` 的 **`[tools]`** 段的 `defaults` 下（`parallel` 控制同批是否并发）。工具清单写在 `[use]` 的 `tools` 中。老写法 `[tools.<name>]` 仍认：加载时搬到 `defaults` 下并发一条 warn。
 
 **① 参数默认值（注入进 `args`）** —— 所有工具都吃这一条，包括动态工具：
 

@@ -79,28 +79,22 @@ impl Drop for Client {
 }
 
 #[test]
-fn mcp_list_reports_declared_and_enabled_tools() {
+fn mcp_list_reports_extensions_and_tools() {
     let s = Sandbox::new("mcp-list");
     let list = |args: &[&str]| {
         let out = s.run(args);
         assert_eq!(out.code, 0, "{}", out.detail());
         out.stdout.split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    assert!(list(&["mcp", "--list"]).contains("cu 6 0"));
+    assert!(list(&["mcp", "--list"]).contains("cu 6"));
     assert!(!s.sessions().exists());
     assert!(!s.home.join("memory.md").exists());
-    assert_eq!(list(&["mcp", "--list", "cu"]).matches(" yes").count(), 6);
-
-    fs::create_dir_all(&s.home).unwrap();
-    let config = s.home.join("config.toml");
-    fs::write(&config, "[mcp]\nspec = ['cu/windows as windows']\n").unwrap();
-    assert!(list(&["mcp", "--list"]).contains("cu 6 1"));
-    let tools = list(&["mcp", "cu", "--list"]);
-    assert!(tools.contains("cu windows yes"));
-    assert!(tools.contains("cu cu__act no"));
+    let tools = list(&["mcp", "--list", "cu"]);
+    assert_eq!(tools.matches("cu__").count(), 6);
+    assert!(tools.contains("cu cu__windows"));
     assert!(!tools.contains("cu__run"));
-    fs::write(&config, "[mcp]\nspec = []\n").unwrap();
-    assert_eq!(list(&["mcp", "--list", "cu"]).matches(" no").count(), 6);
+    assert!(!tools.contains("ENABLED"));
+    assert_eq!(s.run(&["mcp"]).code, 2);
 
     // A bare "list" is an extension name, never a subcommand.
     for args in [&["mcp", "list"][..], &["mcp", "--list", "cu,list"]] {
@@ -112,12 +106,31 @@ fn mcp_list_reports_declared_and_enabled_tools() {
 }
 
 #[test]
-fn mcp_exports_only_selected_aliases() {
+fn removed_configuration_cannot_silently_widen_access() {
+    let s = Sandbox::new("mcp-old-config");
+    fs::create_dir_all(&s.home).unwrap();
+    for (text, hint) in [
+        ("[mcp]\nspec = ['cu/status']", "[mcp]"),
+        ("[expose]\ntools = []", "[use]"),
+    ] {
+        fs::write(s.home.join("config.toml"), text).unwrap();
+        let out = s.run(&["mcp", "cu"]);
+        assert_ne!(out.code, 0, "{}", out.detail());
+        assert!(out.stderr.contains(hint), "{}", out.detail());
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn mcp_exports_only_selected_extensions() {
     let s = Sandbox::new("mcp-exports");
     fs::create_dir_all(&s.home).unwrap();
     let config = s.home.join("config.toml");
-    fs::write(&config, "[expose]\ntools = ['cu']\n").unwrap();
-    assert!(Client::start(&s, &["mcp"]).list().is_empty());
+    fs::write(
+        &config,
+        "[use]\ntools = []\nmcp = [{name='bad', command='pie-missing'}]\n",
+    )
+    .unwrap();
     let mut all = Client::start(&s, &["mcp", "cu"]);
     assert_eq!(
         all.list(),
@@ -136,25 +149,12 @@ fn mcp_exports_only_selected_aliases() {
         json!({"name":"cu__status","arguments":{"code":"pass"}}),
     );
     assert_eq!(invalid["result"]["isError"], true);
-    fs::write(&config, "[mcp]\nspec = ['cu/windows as list_windows']\n").unwrap();
-    for args in [&["mcp"][..], &["mcp", "cu"]] {
-        let mut c = Client::start(&s, args);
-        assert_eq!(c.list(), ["list_windows"]);
-        for (i, name) in [
-            "cu__windows",
-            "cu/windows",
-            "cu__run",
-            "cu/run",
-            "cu__act",
-            "bash",
-            "session/save",
-        ]
+    for (i, name) in ["cu/windows", "cu__run", "cu/run", "bash", "session/save"]
         .iter()
         .enumerate()
-        {
-            let reply = c.call(3 + i as u32, "tools/call", json!({"name":name}));
-            assert_eq!(reply["error"]["code"], -32602, "{name}");
-        }
+    {
+        let reply = all.call(4 + i as u32, "tools/call", json!({"name":name}));
+        assert_eq!(reply["error"]["code"], -32602, "{name}");
     }
     for spec in ["cu,missing", "cu/*", "cu,"] {
         let out = s.run(&["mcp", spec]);
@@ -246,7 +246,7 @@ fn mcp_combines_extensions() {
     );
     let details = s.run(&["mcp", "--list", "cu,memory"]);
     assert!(details.stdout.contains("memory__stats"));
-    assert_eq!(details.stdout.matches("yes").count(), 7);
+    assert_eq!(details.stdout.matches("__").count(), 7);
     let mut c = Client::start(&s, &["mcp", "cu,memory"]);
     let tools = c.list();
     assert_eq!(tools.len(), 7);

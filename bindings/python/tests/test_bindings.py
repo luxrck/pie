@@ -2293,7 +2293,7 @@ def test_registry_isolation_and_alias_rollback():
 def test_command_conflict_keeps_the_previous_registry(tmp_path, monkeypatch):
     monkeypatch.setenv("PIE_HOME", str(tmp_path))
     config = tmp_path / "config.toml"
-    config.write_text('[expose]\ncommands = ["memory/search as help"]\n')
+    config.write_text('[use]\ncommands = ["memory/search as help"]\n')
     cfg = pie.Config.load(str(config))
     memory = pie.Registry("memory")
 
@@ -2594,9 +2594,8 @@ def extension():
         return {"n": ctx.state["n"]}
     return registry
 """)
-    config.update({"expose": {"tools": [], "mcp": ["local"]},
-                   "tools": {"defaults": {"local__count": {"step": 2}}},
-                   "mcp": {"spec": []}})
+    config.update({"use": {"tools": [], "mcp": ["local"]},
+                   "tools": {"defaults": {"local__count": {"step": 2}}}})
 
     async def check():
         p = pie.Pie(config)

@@ -65,18 +65,18 @@ pie --tools read                       # 只读文件
 pie app --tools core,exec,task         # 增加 Python 解释器和子任务
 ```
 
-要让所有入口默认使用同一组工具，在 `config.toml` 中设置 `[expose]` 下的 `tools`。
+要让所有入口默认使用同一组工具，在 `config.toml` 中设置 `[use]` 下的 `tools`。
 
 ```toml
-[expose]
+[use]
 tools = ["core", "exec", "task"]
 ```
 
 [持久 Python 工具](docs/repl-tool.md) 支持通过 `--tools core,exec,cu` 启用两个独立的 IPython 解释器。`cu` 工具通过 [pie.cu](docs/cu.md) 调用原生桌面后端，可操作本机桌面并将窗口截图发给模型。
 
-在 `[expose]` 添加 `mcp = ["cu"]`，Pie 就能通过 MCP 调用本地 CU。也可以[连接外部 stdio 或 HTTP 服务](docs/extension.md#mcp-客户端)。
+在 `[use]` 添加 `mcp = ["cu"]`，Pie 就能通过 MCP 调用本地 CU。也可以[连接外部 stdio 或 HTTP 服务](docs/extension.md#mcp-客户端)。
 
-用 `pie mcp --list` 查看支持 MCP 的扩展，`pie mcp --list cu` 查看 CU 工具。外部 MCP 客户端可用 `pie mcp cu` 启动 [CU 服务](docs/cu.md#接入-mcp-客户端)，或用 `pie mcp` 按[配置](docs/extension.md#stdio-mcp-服务)导出。
+用 `pie mcp --list` 查看支持 MCP 的扩展，`pie mcp --list cu` 查看 CU 工具。外部 MCP 客户端可用 `pie mcp cu` 启动 [CU 服务](docs/cu.md#接入-mcp-客户端)。要[同时提供多个扩展](docs/extension.md#stdio-mcp-服务)，用逗号分隔扩展名。
 
 [Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。两端均支持 `act --background` 定向操作，Windows 对焦点和组合键有限制。Windows 和 macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
 

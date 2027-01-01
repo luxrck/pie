@@ -321,7 +321,7 @@ pub struct PythonConfig {
 /// Which operations Pie makes available to its own users and model.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Expose {
+pub struct Use {
     #[serde(
         deserialize_with = "de_tool_spec",
         skip_serializing_if = "Option::is_none"
@@ -333,8 +333,8 @@ pub struct Expose {
     pub mcp: Vec<McpSource>,
 }
 
-impl Expose {
-    pub fn spec(&self) -> Option<String> {
+impl Use {
+    pub fn tool_spec(&self) -> Option<String> {
         self.tools.as_ref().map(|tokens| tokens.join(","))
     }
 }
@@ -361,21 +361,13 @@ pub enum McpSource {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct McpConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// Allowlist for the standalone stdio server, independent of client imports.
-    pub spec: Option<Vec<String>>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub struct ToolsConfig {
     pub parallel: Option<bool>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub defaults: HashMap<String, toml::Table>,
 }
 
-/// `expose.tools` 收两种写法：数组（`["core", "task"]`）或逗号串（`"core,task"`）。
+/// `use.tools` 收两种写法：数组（`["core", "task"]`）或逗号串（`"core,task"`）。
 fn de_tool_spec<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -704,8 +696,7 @@ pub struct Config {
     pub max_retry_delay_seconds: f64,
     pub theme: String,
     pub follow_up: FollowUpMode,
-    pub expose: Expose,
-    pub mcp: McpConfig,
+    pub r#use: Use,
     /// 工具并发与默认参数。
     pub tools: ToolsConfig,
     /// `[python]`：解释器（现在只有 `exec` 用它）。
@@ -785,8 +776,7 @@ impl Default for Config {
             theme: "catppuccin".to_string(),
             follow_up: FollowUpMode::default(),
             tools: ToolsConfig::default(),
-            expose: Default::default(),
-            mcp: Default::default(),
+            r#use: Default::default(),
             python: PythonConfig::default(),
             tui: TuiConfig::default(),
             files: FilesConfig::default(),
@@ -949,6 +939,15 @@ impl Config {
             // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`；`parallel_tools` /
             // `[tools.<name>]` → `[tools]`），否则会被静默忽略
             migrate_legacy_files(&mut raw);
+            if raw.contains_key("expose") {
+                return Err(ConfigError::Parse(
+                    path.clone(),
+                    "请将 [expose] 改名为 [use]".into(),
+                ));
+            }
+            if raw.contains_key("mcp") {
+                return Err(ConfigError::Parse(path.clone(), "请移除 [mcp]，用 pie mcp <扩展名> 导出该扩展声明的全部 MCP 工具。接入服务请用 [use] 下的 mcp".into()));
+            }
             if raw.contains_key("commands")
                 || raw
                     .get("tools")
@@ -956,7 +955,7 @@ impl Config {
             {
                 return Err(ConfigError::Parse(
                     path.clone(),
-                    "请将工具和命令清单移至 [expose] 下的 tools 和 commands".into(),
+                    "请将工具和命令清单移至 [use] 下的 tools 和 commands".into(),
                 ));
             }
             migrate_legacy_tools(&mut raw);
@@ -1226,8 +1225,7 @@ impl Config {
             );
         }
         put("tools", V::Table(tools));
-        put("expose", V::try_from(&self.expose).expect("expose config"));
-        put("mcp", V::try_from(&self.mcp).expect("MCP export config"));
+        put("use", V::try_from(&self.r#use).expect("use config"));
         let mut python = toml::map::Map::new();
         if let Some(interpreter) = &self.python.interpreter {
             python.insert("interpreter".to_string(), V::String(interpreter.clone()));
@@ -1299,9 +1297,8 @@ const CONFIG_KEY_ORDER: &[&str] = &[
     "files",
     "tui",
     "python",
-    "expose",
+    "use",
     "tools",
-    "mcp",
 ];
 
 /// 文件开头：`api_key` 不落地，就得在文件里说清楚它去哪儿了。
@@ -1965,23 +1962,22 @@ lean = true
     }
 
     #[test]
-    fn expose_roundtrips_inline_mcp_sources() {
+    fn use_roundtrips_inline_mcp_sources() {
         let config: Config = toml::from_str(r#"
-[expose]
+[use]
 tools = []
 commands = ["memory/search as find"]
 mcp = ["cu", { name = "test", command = "helper", args = ["mcp"] }, { name = "remote", url = "https://example.invalid/mcp", token_env = "MY_TOKEN" }]
-[mcp]
-spec = ["memory/*"]
 "#).unwrap();
         let text = config.render();
+        assert!(text.contains("[use]") && !text.contains("[mcp]"), "{text}");
         assert!(text.contains("mcp = ["), "{text}");
-        assert!(!text.contains("[[expose.mcp]]"));
+        assert!(!text.contains("[[use.mcp]]"));
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.to_toml(), config.to_toml());
         assert!(
             toml::from_str::<Config>(
-                r#"[expose]
+                r#"[use]
 mcp = [{name = "invalid", command = "app", url = "https://example.invalid"}]"#
             )
             .is_err()
@@ -1989,17 +1985,17 @@ mcp = [{name = "invalid", command = "app", url = "https://example.invalid"}]"#
     }
 
     #[test]
-    fn expose_accepts_tools_as_list_or_string() {
+    fn use_accepts_tools_as_list_or_string() {
         // ① 数组简写：只给清单
-        let list: Config = toml::from_str("[expose]\ntools = [\"core\", \"task\"]\n").unwrap();
-        assert_eq!(list.expose.spec().as_deref(), Some("core,task"));
+        let list: Config = toml::from_str("[use]\ntools = [\"core\", \"task\"]\n").unwrap();
+        assert_eq!(list.r#use.tool_spec().as_deref(), Some("core,task"));
         assert!(list.tools.defaults.is_empty());
         assert!(list.parallel_tools(), "`parallel` 没写 = 默认并发");
 
         // ② 表形态：清单 + 开关 + 每工具默认参数
         let table: Config = toml::from_str(
             r#"
-[expose]
+[use]
 tools = ["core", "task"]
 [tools]
 parallel = false
@@ -2009,22 +2005,22 @@ _max_lines = 200
 "#,
         )
         .unwrap();
-        assert_eq!(table.expose.spec().as_deref(), Some("core,task"));
+        assert_eq!(table.r#use.tool_spec().as_deref(), Some("core,task"));
         assert!(!table.parallel_tools());
         assert_eq!(
             table.tool_defaults()["bash"]["_max_lines"].as_integer(),
             Some(200)
         );
 
-        // ③ `spec` 写逗号串也行（数组的等价写法，token 顺手 trim）
-        let joined: Config = toml::from_str("[expose]\ntools = \"core, task\"\n").unwrap();
-        assert_eq!(joined.expose.spec().as_deref(), Some("core,task"));
+        // ③ `tools` 写逗号串也行（数组的等价写法，token 顺手 trim）
+        let joined: Config = toml::from_str("[use]\ntools = \"core, task\"\n").unwrap();
+        assert_eq!(joined.r#use.tool_spec().as_deref(), Some("core,task"));
 
         // ④ 不写 = 默认集；`[]` = 一个都不装（与 `--tools ""` 同一条路）
-        assert_eq!(Config::default().expose.tools, None);
-        assert_eq!(Config::default().expose.spec(), None);
-        let none: Config = toml::from_str("[expose]\ntools = []\n").unwrap();
-        assert_eq!(none.expose.spec().as_deref(), Some(""));
+        assert_eq!(Config::default().r#use.tools, None);
+        assert_eq!(Config::default().r#use.tool_spec(), None);
+        let none: Config = toml::from_str("[use]\ntools = []\n").unwrap();
+        assert_eq!(none.r#use.tool_spec().as_deref(), Some(""));
     }
 
     /// 老配置搬家：`[tools.<name>]` → `tools.defaults.<name>`、顶层 `parallel_tools` →
@@ -2086,7 +2082,7 @@ _max_lines = 200
     #[test]
     fn tools_defaults_render_inline_and_round_trip() {
         let c: Config = toml::from_str(
-            "[expose]\ntools = [\"core\", \"task\"]\n[tools]\nparallel = false\n\n[tools.defaults.bash]\n_max_lines = 200\n\n[tools.defaults.read]\n_max_image_bytes = 123\n",
+            "[use]\ntools = [\"core\", \"task\"]\n[tools]\nparallel = false\n\n[tools.defaults.bash]\n_max_lines = 200\n\n[tools.defaults.read]\n_max_image_bytes = 123\n",
         )
         .unwrap();
         let text = c.render();
@@ -2107,7 +2103,7 @@ _max_lines = 200
         );
 
         let back: Config = toml::from_str(&text).expect("默认配置要能读回");
-        assert_eq!(back.expose.tools, c.expose.tools);
+        assert_eq!(back.r#use.tools, c.r#use.tools);
         assert_eq!(back.parallel_tools(), c.parallel_tools());
         assert_eq!(back.tools.defaults, c.tools.defaults);
         assert_eq!(back.to_toml(), c.to_toml(), "排版不能改语义：\n{text}");
@@ -2335,10 +2331,10 @@ _max_lines = 200
         );
         // ③ 空表不占版面；键序是「身份 → 行为 → 四张表」，不是字典序
         assert!(!text.contains("[python]"), "\n{text}");
-        // `[tools]` 一定有（`parallel` 是总写出来的默认值），但空的 `spec` / `defaults` 不占版面
+        // `[tools]` 一定有（`parallel` 是总写出来的默认值），但空的 `[use]` / `defaults` 不占版面
         assert!(text.contains("[tools]\nparallel = true"), "\n{text}");
         assert!(!text.contains("defaults"), "空 defaults 不该落盘：\n{text}");
-        assert!(!text.contains("spec"), "没配 spec 就不写：\n{text}");
+        assert!(!text.contains("[use]"), "没配 [use] 就不写：\n{text}");
         let at = |key: &str| text.find(&format!("\n{key} =")).unwrap_or(usize::MAX);
         assert!(at("model") < at("base_url"), "\n{text}");
         assert!(at("base_url") < at("reasoning_effort"), "\n{text}");

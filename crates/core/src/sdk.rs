@@ -734,16 +734,16 @@ impl Pie {
     }
 }
 
-/// 配置里的**默认工具集**：内置那几件（带私有参数默认值）再按 `[expose] tools` 裁一刀。
+/// 配置里的**默认工具集**：内置那几件（带私有参数默认值）再按 `[use] tools` 裁一刀。
 ///
-/// `spec` 不写 = 不裁（默认集 `read`/`edit`/`writ`/`bash`）；写了就按 `--tools` 的语法来
-/// （见 [`crate::tools::spec`]），`spec = []` = 一个都不装。
+/// `tools` 不写 = 不裁（默认集 `read`/`edit`/`writ`/`bash`）；写了就按 `--tools` 的语法来
+/// （见 [`crate::tools::spec`]），`tools = []` = 一个都不装。
 ///
 /// 先装表、再裁：上面那条“内置那几件”的默认值（`read` 的 `_max_image_bytes` 等）
 /// 在 `tool_defaults()` 里算好，裁的时候跟着 `defaults` 走。
 fn configured_tools(config: &Config) -> Result<Registry> {
     let registry = Registry::builtins(config.tool_defaults());
-    crate::tools::tools_from_spec(config.expose.spec().as_deref(), registry)
+    crate::tools::tools_from_spec(config.r#use.tool_spec().as_deref(), registry)
         .and_then(|r| crate::mcp::install(r, config))
         .map_err(Error::Args)
 }

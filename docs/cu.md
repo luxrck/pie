@@ -33,28 +33,20 @@
 
 如果客户端找不到 `pie`，请将 `command` 改为该程序的绝对路径。调用 CU 需要安装匹配的 Pie Python 绑定，解释器选择见下文。启动和列出工具不要求模型 API Key，也不会采集桌面。可先调用 `cu__status` 检查权限。
 
-完整导出允许客户端读取屏幕、启动应用并控制输入。只对可信客户端开放。要限制为查看权限、窗口和画面，可在 Pie 的 `config.toml` 中写入以下配置。
+`pie mcp cu` 提供上表全部六个结构化工具，允许客户端读取屏幕、启动应用并控制输入。请只向可信客户端开放。可用 `pie mcp --list cu` 查看清单。
 
-```toml
-[mcp]
-spec = ["cu/status", "cu/windows", "cu/observe"]
-```
-
-此时 `pie mcp` 和 `pie mcp cu` 都只提供这三个工具。如果还要操作桌面，需在列表中加入 `"cu/act"`。
-
-在同一连接内，先用 `cu__observe` 取得 `snapshot`，再把它与 `actions` 传给 `cu__act`。连接重启或操作取消后请重新观察，避免重放已经执行的动作。多扩展与别名见 [stdio MCP 服务](extension.md#stdio-mcp-服务)。
+在同一连接内，先用 `cu__observe` 取得 `snapshot`，再把它与 `actions` 传给 `cu__act`。连接重启或操作取消后请重新观察，避免重放已经执行的动作。多扩展用法见 [stdio MCP 服务](extension.md#stdio-mcp-服务)。
 
 ### Python 宿主
 
-Python 宿主也可以直接检查声明、解析导出名并调用。MCP 筛选只控制导出，受信任的 SDK 仍可通过规范名调用已注册的 Op。处理外部请求时，只从筛选后的导出表解析名称。
+Python 宿主也可以直接检查声明、解析导出名并调用。受信任的 SDK 仍可通过规范名调用已注册的 Op。处理外部请求时，只从 MCP 导出表解析名称。
 
 ```python
 import pie
 from pie import cu
 
 config = pie.Config()
-config.update({"mcp": {"spec": ["cu/*"]}})
-registry = pie.Registry.from_spec("", config)
+registry = cu.extension()
 print(registry.specs("mcp"))
 methods = registry.exports("mcp")
 session = pie.Session.ephemeral(config, pie.LlmClient(config), registry)

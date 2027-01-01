@@ -72,23 +72,27 @@ pub fn configured(
     spec: Option<&str>,
     config: &pie_core::Config,
 ) -> Result<Registry, String> {
-    if config
-        .expose
-        .mcp
-        .iter()
-        .any(|source| matches!(source, pie_core::config::McpSource::Local(name) if name == "cu"))
-    {
-        for_spec(registry, spec, Some(&["cu/*".into()]))
-    } else {
-        for_spec(registry, spec, config.mcp.spec.as_deref())
-    }
+    let mcp =
+        config.r#use.mcp.iter().any(
+            |source| matches!(source, pie_core::config::McpSource::Local(name) if name == "cu"),
+        );
+    install(registry, spec, mcp)
 }
 
-/// An MCP-only selection must never install the Python code runner.
-pub fn for_spec(
+/// Register the structured MCP operations without installing the Python code runner.
+pub fn mcp(mut registry: Registry) -> Result<Registry, String> {
+    if !registry.operations().any(|op| op.owner == "cu") {
+        let mut cu = Registry::new("cu");
+        ops::install(&mut cu, default_python());
+        registry.merge(cu)?;
+    }
+    Ok(registry)
+}
+
+fn install(
     mut registry: Registry,
     spec: Option<&str>,
-    mcp: Option<&[String]>,
+    include_mcp: bool,
 ) -> Result<Registry, String> {
     let selected = spec.unwrap_or_default().split(',').any(|token| {
         matches!(
@@ -98,21 +102,14 @@ pub fn for_spec(
     });
     if selected && registry.get("cu").is_none() && registry.operation("cu/run").is_none() {
         registry.merge(extension(default_python()))?;
-    } else if mcp.is_some_and(|items| {
-        items
-            .iter()
-            .any(|item| item.trim_start().starts_with("cu/"))
-    }) && !registry.operations().any(|op| op.owner == "cu")
-    {
-        let mut cu = Registry::new("cu");
-        ops::install(&mut cu, default_python());
-        registry.merge(cu)?;
+    } else if include_mcp {
+        return mcp(registry);
     }
     Ok(registry)
 }
 
 pub fn from_spec(spec: Option<&str>, registry: Registry) -> Result<Registry, String> {
-    pie_core::tools::tools_from_spec(spec, for_spec(registry, spec, None)?)
+    pie_core::tools::tools_from_spec(spec, install(registry, spec, false)?)
 }
 
 #[cfg(test)]
@@ -144,20 +141,20 @@ mod tests {
     #[test]
     fn structured_exports_are_independent_of_model_tools() {
         let mut config = pie_core::Config::default();
-        config.mcp.spec = Some(vec![
-            "cu/windows as list_windows".into(),
-            "cu/observe".into(),
-        ]);
-        let mut registry = for_spec(Registry::default(), None, config.mcp.spec.as_deref()).unwrap();
+        config
+            .r#use
+            .mcp
+            .push(pie_core::config::McpSource::Local("cu".into()));
+        let mut registry = configured(Registry::default(), None, &config).unwrap();
         registry.configure(&config).unwrap();
         assert!(registry.operation("cu/run").is_none());
         assert!(registry.names().is_empty());
         assert_eq!(
-            registry.resolve("mcp", "list_windows").unwrap().name(),
+            registry.resolve("mcp", "cu__windows").unwrap().name(),
             "cu/windows"
         );
         assert!(registry.resolve("mcp", "cu__observe").is_some());
-        assert!(registry.resolve("mcp", "cu__act").is_none());
+        assert!(registry.resolve("mcp", "cu__act").is_some());
         let full = from_spec(Some("cu/*"), Registry::default()).unwrap();
         assert_eq!(full.get("cu").unwrap().name, "cu/run");
         assert_eq!(

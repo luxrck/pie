@@ -295,17 +295,12 @@ impl Registry {
         // An explicit host selection (e.g. --tools) takes precedence. A raw SDK
         // registry can only be narrowed by configuration, never gain a tool.
         if !next.selected
-            && let Some(spec) = &config.expose.tools
+            && let Some(spec) = &config.r#use.tools
         {
             next = crate::tools::spec::apply_spec(&spec.join(","), next, false)?;
         }
-        for (kind, options) in [
-            ("mcp", &config.mcp.spec),
-            ("command", &config.expose.commands),
-        ] {
-            if let Some(spec) = options {
-                next.filter(kind, spec)?;
-            }
+        if let Some(commands) = &config.r#use.commands {
+            next.filter("command", commands)?;
         }
         *self = next;
         Ok(())

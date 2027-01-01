@@ -514,7 +514,7 @@ async fn run(mut args: Args, stop: Cancel) -> Result<(), String> {
     }
     config.compaction = None;
     // Dive supplies its own single CU operation, independent of the chat tool list.
-    config.expose = Default::default();
+    config.r#use = Default::default();
     let python = interpreter(&config, args.python);
     if args.print_python {
         println!("{python}");

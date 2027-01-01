@@ -562,18 +562,14 @@ def test_structured_batch(cu_session, monkeypatch, tmp_path):
         session.apply("cu/act", snapshot=token, actions=[dict(action="wait", ms=1)])
 
 
-def test_mcp_only_and_aliases():
-    import pie
-
-    config = pie.Config()
-    config.update({"mcp": {"spec": ["cu/windows as list_windows", "cu/act"]}})
-    assert config.to_dict()["mcp"]["spec"] == ["cu/windows as list_windows", "cu/act"]
-    registry = pie.Registry.from_spec("", config)
-    assert registry.names() == []
-    assert registry.exports("mcp") == {"list_windows": "cu/windows", "cu__act": "cu/act"}
+def test_mcp_exports():
+    registry = cu.extension()
+    assert registry.exports("mcp")["cu__windows"] == "cu/windows"
+    assert len(registry.exports("mcp")) == 6
+    assert "cu__run" not in registry.exports("mcp")
     schemas = {r["name"]: r["inputSchema"] for r in registry.specs("mcp")}
     assert schemas.keys() == registry.exports("mcp").keys()
     assert set(schemas["cu__act"]["required"]) == {"snapshot", "actions"}
     assert "code" not in schemas["cu__act"]["properties"]
-    assert set(schemas["list_windows"]["properties"]) == {"query"}
+    assert set(schemas["cu__windows"]["properties"]) == {"query"}
     assert len(cu.extension().specs()) == 1

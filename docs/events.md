@@ -57,7 +57,7 @@ let _status = pie.on("turn/completed", |_, ctx| {
 | --- | --- | --- | --- |
 | `memory/search` | `memory_search` | `/memory search` | `memory__search` |
 
-只启用已声明的出口。`[expose]` 的 `tools`、`commands` 和 `[mcp]` 的 `spec` 各自筛选对应出口，`memory/*` 选择整组，`memory/search as find` 设置别名。命令别名会自动补 `/`。用 [`pie mcp`](extension.md#stdio-mcp-服务) 启动独立的 stdio 服务。TUI 和 Web 都使用宿主的命令目录。`/memory search "架构设计" --limit 10` 将唯一必填字符串作为位置参数，其他字段用具名参数，复杂输入可直接跟 JSON 对象。Web 通过 [command/run](rpc.md) 调用，不能借此访问未导出的操作。
+只启用已声明的出口。`[use]` 中的 `tools` 和 `commands` 分别筛选模型工具和斜杠命令，`memory/*` 选择整组，`memory/search as find` 设置别名。命令别名会自动补 `/`。用 [`pie mcp <扩展名>`](extension.md#stdio-mcp-服务) 导出所选扩展声明的全部 MCP 工具。TUI 和 Web 都使用宿主的命令目录。`/memory search "架构设计" --limit 10` 将唯一必填字符串作为位置参数，其他字段用具名参数，复杂输入可直接跟 JSON 对象。Web 通过 [command/run](rpc.md) 调用，不能借此访问未导出的操作。
 
 `registry.on(topic, listener)` 随每个 Pie 绑定。可编辑事件按顺序等待，普通通知按会话排队，最多缓存 256 次回调，每次最多执行 30 秒。队满时拒绝新通知并报告。会话关闭时取消正在等待的普通通知、丢弃积压，在异步运行时内单独投递关闭事件。扩展用 `ctx.emit("memory/updated", data)` 发布本域的 JSON 对象。发布者身份由宿主确定，不能伪造内核或其他扩展的事件。
 

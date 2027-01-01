@@ -80,7 +80,7 @@ for line in sys.stdin:
                       token_env="FIXTURE_TOKEN")
 
     async def check():
-        config.update({"expose": {"tools": [], "mcp": [source]}})
+        config.update({"use": {"tools": [], "mcp": [source]}})
         p = pie.Pie(config)
         assert await p.apply("mcp/fixture/echo_text", text="hello") == "hello"
         with pytest.raises(pie.OpError, match="rejected"):
@@ -113,7 +113,7 @@ registry.serve()
 """)
     config = pie.Config()
     source = dict(name="example", command=sys.executable, args=[str(script)])
-    config.update({"expose": {"mcp": [source]}})
+    config.update({"use": {"mcp": [source]}})
 
     async def check():
         p = pie.Pie(config)

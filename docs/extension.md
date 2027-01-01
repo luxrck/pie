@@ -14,7 +14,7 @@ memory.register(search)?;
 registry.merge(memory)?;
 ```
 
-规范名是 `memory/search`。默认工具名为 `memory_search`，默认命令为 `/memory search`，MCP 候选名为 `memory__search`。MCP 声明不会启动服务。用 `[expose]` 的 `tools`、`commands` 和 `[mcp]` 的 `spec` 独立筛选出口，支持 `memory/*` 和 `memory/search as find`。命令接受 JSON 对象，也可以将唯一必填字符串作为位置参数，其他选项用 `--limit 10`。
+规范名是 `memory/search`。默认工具名为 `memory_search`，默认命令为 `/memory search`，MCP 候选名为 `memory__search`。MCP 声明不会启动服务。用 `[use]` 的 `tools` 和 `commands` 分别筛选模型工具和斜杠命令，支持 `memory/*` 和 `memory/search as find`。命令接受 JSON 对象，也可以将唯一必填字符串作为位置参数，其他选项用 `--limit 10`。
 
 持有会话时用 `pie.apply(op).await`。扩展调用 `ctx.submit(method, params)?` 即提交，回执可等待。工具或监听器请求会话写操作时只排队，等待该回执立即报错，不能重提。持有共享会话的外部宿主可预先创建 `Ctx::client(&pie).await`，提交后自动唤醒空闲会话。关闭会话会终止等待。取消不依赖会话锁。
 
@@ -22,10 +22,10 @@ registry.merge(memory)?;
 
 ## MCP 客户端
 
-`[expose]` 配置 Pie 自己能使用的能力。旧的 `[tools].spec` 和 `[commands].spec` 分别移到 `[expose]` 里的 `tools` 和 `commands`。工具参数仍写在 `[tools].defaults`。示例中的三种服务可以单独使用，外部命令和地址需要换成实际服务。
+`[use]` 配置 Pie 自己能使用的能力。旧配置请将 `[expose]` 改为 `[use]`，删除顶层 `[mcp]`。如果以前只允许导出部分工具，请先核对下方的导出范围再启动服务。工具参数仍写在 `[tools].defaults`。示例中的三种服务可以单独使用，外部命令和地址需要换成实际服务。
 
 ```toml
-[expose]
+[use]
 tools = ["core", "task"]
 commands = ["context/*"]
 mcp = [
@@ -48,24 +48,18 @@ defaults = { docs__search = { limit = 5 } }
 ## stdio MCP 服务
 
 ```sh
-pie mcp --list       # 查看各扩展声明的工具数和默认启用数
+pie mcp --list       # 查看各扩展声明的 MCP 工具数
 pie mcp --list cu    # 查看 pie mcp cu 会提供哪些工具
-pie mcp              # 按 [mcp].spec 导出
 pie mcp cu           # 选择 CU
 pie mcp cu,memory    # 还需编译并安装 memory 示例扩展
 ```
 
-`--list` 只查看注册表，不启动服务。指定扩展时会列出每个工具的启用状态，已启用的工具显示客户端实际使用的名称。扩展名可以是 `list`，例如 `pie mcp list` 会尝试启动这个扩展。
+`--list` 只查看注册表，不启动服务。扩展名可以是 `list`，例如 `pie mcp list` 会尝试启动这个扩展。
 
 MCP 客户端通过标准输入输出启动并连接 Pie。日志写入标准错误。每个进程使用独立的临时会话，同一连接内的工具串行执行并共享扩展状态。无需启动 `pie server` 或填写模型 API Key。
 
-```toml
-[mcp]
-spec = ["cu/windows as windows", "memory/*"]
-```
-
-- 不带参数时，未配置 `[mcp].spec` 就不会导出工具。单独设置 `[expose]` 不会开放 MCP 访问。
-- 指定扩展时，未配置 `[mcp].spec` 就导出该扩展声明的全部 MCP 工具。已有配置时只取交集，并保留配置中的别名。上例中 `pie mcp cu` 只导出 `windows`。显式指定的扩展不存在或没有可用出口时启动失败。
+- 启动服务必须显式指定扩展名。任何一个扩展不存在或没有声明 MCP 工具，整条命令都会失败。
+- 每个选中的扩展会提供它声明的全部 MCP 工具，工具名由扩展决定。配置文件不再筛选或重命名导出的工具。`[use].mcp` 只控制 Pie 接入的服务。
 - `tools/list` 返回导出名和输入 Schema。`tools/call` 仅接受已导出的名字。JSON 对象以文本和 `structuredContent` 两种形式返回，图片以 MCP 图片块返回。执行失败时检查 `isError`。可用 `notifications/cancelled` 取消运行中或等待中的调用。
 
 CU 的客户端配置与权限见 [接入 MCP 客户端](cu.md#接入-mcp-客户端)。WASM 扩展需要启用 `wasm` feature。
@@ -101,10 +95,10 @@ if __name__ == "__main__":
     extension().serve()
 ```
 
-`Registry.serve()` 复用 Rust 的 stdio 服务，只提供本表声明了 `mcp` 的操作，并受配置的 `[mcp].spec` 限制。它不会递归连接客户端服务。标准输出留给协议，调试信息写到标准错误。Pie CLI 通过下列配置启动脚本，`command` 应指向安装了 Pie 绑定的解释器。
+`Registry.serve()` 复用 Rust 的 stdio 服务，只提供本表声明了 `mcp` 的操作。它不会递归连接客户端服务。标准输出留给协议，调试信息写到标准错误。Pie CLI 通过下列配置启动脚本，`command` 应指向安装了 Pie 绑定的解释器。
 
 ```toml
-[expose]
+[use]
 mcp = [{ name = "memory", command = "python", args = ["/path/to/memory.py"] }]
 ```
 

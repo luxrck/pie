@@ -257,10 +257,8 @@ impl PyConfig {
         let Value::Object(base) = &mut merged else {
             return Err(crate::pie_error("配置序列化失败"));
         };
-        // Empty export tables are intentionally omitted from the TOML file.
-        for key in ["expose", "mcp"] {
-            base.entry(key).or_insert_with(|| serde_json::json!({}));
-        }
+        // An empty [use] table is omitted from the TOML file.
+        base.entry("use").or_insert_with(|| serde_json::json!({}));
         for key in patch.keys() {
             if !base.contains_key(key) {
                 return Err(crate::pie_error(format!(
