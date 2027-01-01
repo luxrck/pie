@@ -115,6 +115,7 @@ impl Sandbox {
         cmd.args(args)
             .current_dir(&self.work)
             .env("PIE_HOME", &self.home)
+            .env("PIE_RELAY", "off")
             // 子进程读不到宿主的 stdin：非交互形态（`pie` 无任务 + 非 tty → 退出码 2 /
             // `-r` 无任务 → 只打印会话状态，这两条正是我们要验的）
             .stdin(Stdio::null());

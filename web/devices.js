@@ -318,13 +318,8 @@ const devices = (() => {
   async function pair() {
     const box = tabs(false);
     const area = node('div', null, 'device-code');
-    box.append(
-      area,
-      node(
-        'p',
-        '用另一台设备扫码或输入配对码。配对后双方可互相操作会话，包括执行工具，在线时自动连接。',
-      ),
-    );
+    const note = node('p', '配对后双方可操作会话和执行工具。');
+    box.append(area, note);
     const row = node('div', null, 'row');
     row.append(
       link('扫码配对', 'scan', scan),
@@ -332,9 +327,10 @@ const devices = (() => {
     );
     box.append(row);
     try {
-      const { address, fallback, code, width, cells } = await rpc('device/code');
+      const { code, width, cells, relay } = await rpc('device/code');
       const expire = () => rpc('device/expire', { code }).catch(() => {});
       if (!box.isConnected || !p.open) return expire();
+      if (relay) note.append(' 已启用跨网配对，直连不可用时通过加密中继连接。');
       invite = code;
       pairing = { box, outgoing: false };
       const canvas = node('canvas');
@@ -348,10 +344,8 @@ const devices = (() => {
           ctx.fillRect((4 + (i % width)) * 6, (4 + Math.floor(i / width)) * 6, 6, 6);
       area.append(
         canvas,
-        node('strong', code.slice(0, 3) + ' ' + code.slice(3)),
-        node('small', address),
-        ...(fallback ? [node('small', fallback)] : []),
-        node('small', '2 分钟有效 · 请勿分享二维码'),
+        node('strong', code.match(/.{3}/g).join(' '), 'pair-code'),
+        node('small', '2 分钟有效 · 请勿分享二维码或数字'),
       );
       const timer = setTimeout(() => {
         area.replaceChildren(link('配对码已过期，重新生成', 'retry', pair));
@@ -395,35 +389,35 @@ const devices = (() => {
     };
     return b;
   }
-  function enter(address = '', code = '', key, fallback) {
+  async function join(box, params) {
+    pairing = { box, outgoing: true };
+    box.replaceChildren(node('p', '正在连接另一台设备…'));
+    try {
+      const { device } = await rpc('device/pair', params);
+      if (box.isConnected && p.open) success(find(device));
+    } catch (e) {
+      if (!box.isConnected || !p.open) return;
+      box.replaceChildren(
+        link('重新扫码', 'scan', scan),
+        link('输入配对码', 'keypad', () => enter()),
+      );
+      error(box, e);
+    }
+  }
+  function enter() {
     const box = sheet('输入配对码');
-    box.append(node('p', '只与可信设备配对。配对后双方可以操作会话和执行工具。'));
+    box.append(node('p', '输入另一台设备二维码下方的数字。请保持两端配对页打开。'));
     const form = node('form');
     box.append(form);
-    const digits = field(form, '配对码', '六位数字');
+    const digits = field(form, '配对码', '000 000 000 000');
     digits.inputMode = 'numeric';
-    digits.maxLength = 6;
-    digits.pattern = '[0-9]{6}';
     digits.required = true;
-    digits.value = code;
-    const addr = field(form, '设备地址', '留空自动发现，或 IP:端口');
-    form.append(node('small', 'IPv6 地址格式为 [IPv6]:端口'));
-    addr.value = address;
-    submitForm(form, '配对', async () => {
-      pairing = { box, outgoing: true };
-      try {
-        const { device } = await rpc('device/pair', {
-          address: addr.value,
-          code: digits.value,
-          key,
-          fallback: addr.value === address ? fallback : undefined,
-        });
-        if (box.isConnected && p.open) success(find(device));
-      } catch (e) {
-        if (box.isConnected && !form.isConnected) box.replaceChildren(form);
-        throw e;
-      }
-    });
+    digits.pattern = '[0-9]{12}';
+    digits.title = '请输入 12 位数字';
+    digits.oninput = () => {
+      digits.value = digits.value.replace(/[\s-]/g, '');
+    };
+    submitForm(form, '配对', () => join(box, { code: digits.value }));
   }
   async function scan() {
     const box = sheet('扫码配对');
@@ -454,7 +448,7 @@ const devices = (() => {
         let pixels = '';
         for (let i = 0; i < rgb.length; i += 4) pixels += String.fromCharCode(rgb[i + 1]);
         const url = await rpc('device/scan', { pixels: btoa(pixels) });
-        const match = /^pie:\/\/pair\/([^/]+)\/(\d{6})\/([\w-]{43})$/.exec(url);
+        const match = /^pie:\/\/pair\/([^/]+)\/(\d{12})\/([\w-]{43})$/.exec(url);
         if (match && box.isConnected && p.open) {
           const addresses = match[1].split(',');
           if (
@@ -462,7 +456,13 @@ const devices = (() => {
             !addresses.every((a) => /^(?:[\d.]+|\[[\da-f:]+\]):\d{1,5}$/i.test(a))
           )
             throw Error('无效的设备地址');
-          return enter(addresses[0], match[2], match[3], addresses[1]);
+          const target = sheet('扫码配对');
+          return join(target, {
+            address: addresses[0],
+            fallback: addresses[1],
+            code: match[2],
+            key: match[3],
+          });
         }
         await new Promise((resolve) => setTimeout(resolve, 300));
       }

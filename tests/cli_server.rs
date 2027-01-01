@@ -21,8 +21,13 @@ impl Client {
         Self::with_args(s, url, &["server"])
     }
     fn with_args(s: &Sandbox, url: &str, args: &[&str]) -> Self {
+        Self::with_relay(s, url, args, "off")
+    }
+    fn with_relay(s: &Sandbox, url: &str, args: &[&str], relay: &str) -> Self {
         let mut child = s
             .pie(args)
+            .env("PIE_DISCOVERY", "off")
+            .env("PIE_RELAY", relay)
             .env("OPENAI_BASE_URL", url)
             .env("OPENAI_API_KEY", "test-only")
             .stdin(Stdio::piped())
@@ -1203,6 +1208,93 @@ impl Client {
 }
 
 #[test]
+fn code_only_pairing_and_reconnect_through_transit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = listener.local_addr().unwrap().to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let accept = || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(&fields[..2], &["please", "relay"]);
+            assert_eq!(fields[2].len(), 64);
+            assert_eq!(&fields[3..5], &["for", "side"]);
+            assert_eq!(fields[5].len(), 16);
+            (socket, fields[2].to_owned(), fields[5].to_owned())
+        };
+        for _ in 0..3 {
+            let (mut a, token, left) = accept();
+            let (mut b, other, right) = accept();
+            assert_eq!(token, other);
+            assert_ne!(left, right);
+            tx.send(token).unwrap();
+            a.write_all(b"ok\n").unwrap();
+            b.write_all(b"ok\n").unwrap();
+            let pipe = |mut from: std::net::TcpStream, mut to: std::net::TcpStream| {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            };
+            pipe(a.try_clone().unwrap(), b.try_clone().unwrap());
+            pipe(b, a);
+        }
+    });
+    let host = Sandbox::new("host-relay");
+    let phone = Sandbox::new("phone-relay");
+    let start = |s| Client::with_relay(s, "http://127.0.0.1:1", &["server", "--app"], &relay);
+    let mut a = start(&host);
+    let mut b = start(&phone);
+    let code = a.call("device/code", json!({}))["code"].clone();
+    // A stale QR falls back to transit but must still verify the QR's key.
+    let stale = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let bad = json!({"address":stale,"code":code,"key":"different-device"});
+    assert!(b.request("device/pair", bad)["error"].is_object());
+    let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(b.call("device/list", json!({}))["devices"], json!([]));
+
+    b.send("device/pair", json!({"code":code}));
+    let request = a.until("device/pairing");
+    assert!(request["address"].is_null());
+    assert_eq!(request["request"], b.until("device/pairing")["request"]);
+    assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
+    let meeting = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(first, meeting);
+    assert_eq!(&meeting[58..], &code.as_str().unwrap()[..6]);
+    a.call(
+        "device/confirm",
+        json!({"request":request["request"],"allow":true}),
+    );
+    let id = b.response()["result"]["device"].clone();
+    assert!(id.is_string());
+    assert_eq!(
+        b.call("device/list", json!({}))["devices"][0]["address"],
+        ""
+    );
+    assert_eq!(
+        b.remote(&id, "initialize", json!({}))["result"]["protocol_version"],
+        1
+    );
+    drop((a, b));
+
+    let _host = start(&host);
+    let mut b = start(&phone);
+    if b.call("device/list", json!({}))["devices"][0]["online"] != true {
+        assert_eq!(b.until("device/changed")["devices"][0]["online"], true);
+    }
+    assert_ne!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), meeting);
+    assert_eq!(
+        b.remote(&id, "initialize", json!({}))["result"]["protocol_version"],
+        1
+    );
+}
+
+#[test]
 fn ipv6_pairing_requires_local_consent_and_an_unexpired_invitation() {
     if TcpListener::bind("[::1]:0").is_err() {
         return;
@@ -1294,18 +1386,16 @@ fn paired_apps_share_the_live_turn_in_both_directions() {
             .next_back()
             .unwrap()
     );
-    let wrong = if code["code"] == "000000" {
-        "111111"
-    } else {
-        "000000"
-    };
+    let pin = code["code"].as_str().unwrap();
+    let wrong = format!("{}{}", &pin[..11], if pin.ends_with('0') { 1 } else { 0 });
     assert!(b.request("device/pair", json!({"address":addr,"code":wrong}))["error"].is_object());
     assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
-    // First address cannot accept the connection. Pair and reconnect over IPv4.
-    let unavailable = TcpListener::bind("[::1]:0")
-        .ok()
-        .map(|l| l.local_addr().unwrap().to_string());
-    b.send("device/pair", json!({"address":unavailable.as_ref().unwrap_or(&addr),"fallback":addr,"code":code["code"]}));
+    // A stale route accepts TCP but never speaks Pie. Still reach the fallback.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    b.send(
+        "device/pair",
+        json!({"address":silent.local_addr().unwrap(),"fallback":addr,"code":code["code"]}),
+    );
     let verify = a.until("device/pairing");
     assert_eq!(verify["request"], b.until("device/pairing")["request"]);
     assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));

@@ -153,16 +153,18 @@ App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后�
 | 本机方法 | 作用 |
 | --- | --- |
 | `device/list`、`device/changed` | 列出本机名称和各设备的 ID、名称、地址、连接方式、在线状态及连接代次。后者是通知 |
-| `device/code`、`device/expire` | 生成一次性配对码、地址 `address`、可选备用地址 `fallback` 和二维码矩阵，或撤销指定 `code` |
+| `device/code`、`device/expire` | 生成 12 位一次性配对码、中继启用标志 `relay`、地址 `address`、可选备用地址 `fallback` 和二维码矩阵，或撤销指定 `code` |
 | `device/scan` | 本地识别 400×400 灰度图，`pixels` 为 Base64 |
-| `device/pair` | 传 `code` 及可选 `address`。扫码时传二维码中的 `key`（主机公钥）和可选 `fallback`。省略地址时通过 IPv4 UDP 39471 发现主机。等待出码端确认后返回 |
-| `device/pairing`、`device/expired` | 本机通知。前者携带 `request` 和 `outgoing`，两端展示同一握手标识的前八个字符，出码端另有设备 ID、名称、地址。后者通知出码端等待的请求已经结束 |
+| `device/pair` | 手输只传 12 位数字字符串 `code`，通过 IPv4 UDP 39471 发现主机。扫码自动传 `address`、`key`（主机公钥）和可选 `fallback`。无法直连时尝试中继。等待出码端确认后返回 |
+| `device/pairing`、`device/expired` | 本机通知。前者携带 `request` 和 `outgoing`，两端展示同一握手标识的前八个字符，出码端另有设备 ID、名称、直连地址（中继时为 `null`）。后者通知出码端等待的请求已经结束 |
 | `device/confirm`、`device/cancel` | 出码端提交完整的 `request` 和布尔值 `allow`。扫码端可按 `request` 取消 |
 | `device/ssh` | 先传主机信息获取指纹，确认后带上指纹和凭据登录。已保存的主机可传 `device` 和本次凭据 |
 | `device/remove` | 传 `device`，关闭连接并移除本机的信任记录 |
 | `device/send`、`device/message` | 本机发送及接收通知，`params` 中的 `device` 指定对端，`message` 是原始 JSON-RPC 对象 |
 
-扫码内容为 `pie://pair/<地址[,备用地址]>/<六位码>/<设备公钥>`，IPv6 使用 `[地址]:端口`。两端须升级后再进行首次配对。仅在 TCP 连接失败时切换地址，设备身份不匹配则终止。首次配对使用 SPAKE2 和 Noise XXpsk0，重连使用 Noise XX 并核对已保存的设备公钥。每端在同一条双向连接上独立发起 RPC。全局数据目录的 `devices.json` 包含设备私钥和对端记录，不能分享。SSH 连接只转发标准 JSONL。Unix 的 `pie server --attach` 使用全局数据目录下的 `run/app.sock`。操作步骤见 [设备与远程会话](gui.md#设备与远程会话)。
+配对码前六位是公开会合号。局域网仅广播 `pie/2 discover <会合号>`，匹配且有效的出码端返回两字节大端端口。中继使用 Transit v1，初次会合标识由 `70696501` 和左侧补零至 56 位的会合号组成。完整配对码只用于两端的 SPAKE2。批准后，若双方启用中继，出码端通过加密连接交付新的 256 位随机重连标识。重连时双方优先直连，失败后用该标识会合并验证已保存的公钥。中继地址不写入对端地址字段。
+
+扫码内容为 `pie://pair/<地址[,备用地址]>/<12 位码>/<设备公钥>`，IPv6 使用 `[地址]:端口`。两端须升级后再进行首次配对。直连在 TCP 建连和 Pie 探测失败时切换地址，设备身份不匹配则终止。首次配对使用 SPAKE2 和 Noise XXpsk0，重连使用 Noise XX 并核对已保存的设备公钥。每端在同一条双向连接上独立发起 RPC。全局数据目录的 `devices.json` 包含设备私钥和对端记录，不能分享。SSH 连接只转发标准 JSONL。Unix 的 `pie server --attach` 使用全局数据目录下的 `run/app.sock`。操作步骤见 [设备与远程会话](gui.md#设备与远程会话)。
 
 ## 本机浏览器
 

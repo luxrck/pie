@@ -1824,6 +1824,13 @@ main header:has(#host:not([hidden])) {
   letter-spacing: 4px;
   font-variant-numeric: tabular-nums;
 }
+.device-code .pair-code {
+  font-size: clamp(16px, 5.5vw, 23px);
+  letter-spacing: 1px;
+  white-space: nowrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
 .devices video {
   width: 100%;
   aspect-ratio: 1;

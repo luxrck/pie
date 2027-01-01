@@ -740,6 +740,8 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
       env: {
         ...process.env,
         PIE_HOME: path.join(root, 'home'),
+        PIE_RELAY: 'off',
+        PIE_DISCOVERY: 'off',
         OPENAI_API_KEY: 'test-only',
         OPENAI_BASE_URL: 'http://127.0.0.1:1',
       },
@@ -749,6 +751,11 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
       fs.rmSync(root, { recursive: true, force: true });
     });
     await page.exposeFunction('writeRpc', (msg) => {
+      // The QR carries the real interface list. Keep the test on loopback.
+      if (msg.method === 'device/pair') {
+        msg.params.address = '127.0.0.1:' + msg.params.address.split(':').pop();
+        delete msg.params.fallback;
+      }
       pie.stdin.write(JSON.stringify(msg) + '\n');
     });
     const lines = require('node:readline').createInterface({ input: pie.stdout });
@@ -819,11 +826,18 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await mac.click('#new');
   await mac.waitForSelector('.session');
   await mac.fill('#input', 'Mac draft');
+  await phone.click('#host');
+  await phone.getByText('添加设备', { exact: true }).click();
+  await phone.getByText('输入配对码', { exact: true }).click();
+  assert.equal(await phone.locator('#panel input').count(), 1);
+  await phone.getByLabel('配对码', { exact: true }).fill('123 456 789 012');
+  assert.equal(await phone.getByLabel('配对码', { exact: true }).inputValue(), '123456789012');
+  await phone.keyboard.press('Escape');
   await mac.click('#device');
   await mac.getByText('添加设备…').click();
-  const code = (await mac.locator('.device-code strong').innerText()).replace(' ', '');
-  const addresses = await mac.locator('.device-code small').allTextContents();
-  const addr = addresses[0];
+  const code = (await mac.locator('.device-code strong').innerText()).replaceAll(' ', '');
+  assert.match(code, /^[0-9]{12}$/);
+  assert.doesNotMatch(await mac.locator('.device-code').innerText(), /:\d+/);
   const decoded = await mac.evaluate(async () => {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 400;
@@ -834,9 +848,8 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     for (let i = 0; i < data.length; i += 4) pixels += String.fromCharCode(data[i]);
     return rpc('device/scan', { pixels: btoa(pixels) });
   });
-  const prefix = 'pie://pair/' + addresses.slice(0, -1).join(',') + '/' + code + '/';
-  assert.ok(decoded.startsWith(prefix));
-  assert.match(decoded.slice(prefix.length), /^[\w-]{43}$/);
+  assert.equal(decoded.split('/')[4], code);
+  assert.match(decoded.split('/')[5], /^[\w-]{43}$/);
   await phone.click('#host');
   await phone.getByText('添加设备', { exact: true }).click();
   // Feed the real QR through the scanner with a virtual camera.
@@ -858,11 +871,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     };
   }, await mac.locator('.device-code canvas').evaluate((c) => c.toDataURL()));
   await phone.getByText('扫码配对', { exact: true }).click();
-  await phone.waitForSelector('[aria-label="配对码"]');
-  assert.equal(await phone.getByLabel('配对码', { exact: true }).inputValue(), code);
-  assert.equal(await phone.getByLabel('设备地址').inputValue(), addr);
-  await phone.getByLabel('设备地址').fill('127.0.0.1:' + addr.split(':').at(-1));
-  await phone.getByRole('button', { name: '配对', exact: true }).click();
+  assert.equal(await phone.getByLabel('设备地址').count(), 0);
   await mac.getByRole('button', { name: '允许配对' }).waitFor();
   assert.equal(await mac.locator('.device-code strong').innerText(), await phone.locator('.device-code strong').innerText());
   await mac.getByRole('button', { name: '允许配对' }).click();
