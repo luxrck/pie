@@ -639,6 +639,15 @@ def _grid_rect(rect, width, height):
     return [left, top, right - left, bottom - top]
 
 
+def _difference(current, previous):
+    if current is previous:
+        return None
+    if hasattr(current, "changes") and hasattr(previous, "changes"):
+        return current.changes(previous)
+    # Tree-only observations and older native bindings.
+    return True if current != previous else None
+
+
 class _Runtime:
     """Serialize actions independently of desktop observation."""
 
@@ -668,6 +677,8 @@ class _Runtime:
         self.sampling_since = None
         self.pending_click = None
         self.recent_views = _deque(maxlen=6)
+        self.picture = None
+        self.picture_key = None
         self.pointer_actions = []
         self.keyboard_sent = False
         self.last_attempt = None
@@ -827,27 +838,44 @@ class _Runtime:
             self.timings = []
         return snapshot
 
+    def visual(self, frame):
+        key = frame.fingerprint[-1]
+        if self.picture_key != key:
+            sample = getattr(_native._rs, "_CuLuma", None)
+            self.picture = sample(frame.image["png"]) if frame.image and sample else key
+            self.picture_key = key
+        return self.picture
+
     def feedback(self, before, last, tree):
         # Only compare completed observations. Ignore transient node IDs, notes
         # and cursor positions. A changed frame alone cannot certify success.
         actions, self.pointer_actions = self.pointer_actions, []
         keyboard, self.keyboard_sent = self.keyboard_sent, False
-        view = hash((self.window, last.title, tree, last.fingerprint[-1]))
+        identity = (self.window, last.title, tree)
+        picture = self.visual(last)
         if before is None or self.correcting:
             self.recent_views.clear()
         previous = self.recent_views[-1] if self.recent_views else None
-        revisited = view in self.recent_views
+        # Reuse the last significant baseline so a slow fade can accumulate.
+        match = next((v for v in reversed(self.recent_views)
+                      if v[0] == identity and _difference(picture, v[1]) is None), None)
+        view = match or (identity, picture)
         self.recent_views.append(view)
-        if view != previous or keyboard:
+        if view is not previous or keyboard:
             self.still, self.last_attempt = 0, None
             if previous is None:
                 return {}
-            if view == previous:
+            if view is previous:
                 return {"feedback": "No visible change after keyboard input. Verify focus and value; do not retype blindly."}
             hint = "View changed; verify the intended effect."
-            if revisited:
+            if match:
                 hint += " This view appeared recently. Check for a loop before repeating earlier actions."
-            return {"feedback": hint}
+            result = {"feedback": hint}
+            rect = _difference(picture, previous[1])
+            if isinstance(rect, list):
+                result["changed_rect"] = (_grid_rect(rect, last.image["width"], last.image["height"])
+                                          if self.grid else rect)
+            return result
         if actions:
             self.still += 1
         if not self.still:
@@ -894,6 +922,8 @@ class _Runtime:
         deadline = fresh_deadline
         observation_error = None
         last = None
+        baseline = self.visual(before) if before else None
+        quiet_picture = None
         changed = False
         stable = False
         while True:
@@ -920,11 +950,15 @@ class _Runtime:
             if prior and (frame.sheet != prior.sheet or
                           (frame.scene and prior.scene and frame.scene.frames.keys() != prior.scene.frames.keys())):
                 opening = frame.started + .35
-            if last is None or last.fingerprint != frame.fingerprint or last.busy != frame.busy:
+            picture = self.visual(frame)
+            if (last is None or last.fingerprint[:-1] != frame.fingerprint[:-1]
+                    or last.busy != frame.busy or _difference(picture, quiet_picture)):
                 quiet_since = frame.started
+                quiet_picture = picture
             # The first AX query can itself start WebKit accessibility.
             # Wait for a quiet sample pair on startup and after cu.open too.
-            changed |= before is None or frame.fingerprint != before.fingerprint
+            changed |= (before is None or frame.fingerprint[:-1] != before.fingerprint[:-1]
+                        or _difference(picture, baseline) is not None)
             last = frame
             # Capture can copy queued pixels before a slow UIA scan. After
             # input, don't accept that first early sample just because scanning

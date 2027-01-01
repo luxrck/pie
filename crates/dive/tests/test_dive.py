@@ -221,6 +221,51 @@ await cu.key("ctrl+a")
         self.assertEqual(len(self.requests), 3)
         self.assertIn("连续 3 轮执行失败", p.stderr)
 
+    def test_completion_locks_actions_and_preserves_subgoals(self):
+        p = self.invoke(code=[
+            'n = await cu.task("bevel"); await cu.task("bevel"); await cu.type("Add Bevel Modifier")',
+            'await cu.done(n); await cu.done()',
+            'await cu.key("a")',
+        ])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "type Add Bevel Modifier\n")
+        text = self.requests[2]["messages"][-1]["content"][1]["text"]
+        frame = json.loads(text.split("Current observation: ")[1])
+        self.assertEqual(frame["tasks"], [dict(id=1, goal="bevel", done=True)])
+        self.assertTrue(frame["finished"])
+        self.assertIn("Answer now", text)
+        self.assertIn("Add Bevel Modifier", text.split("Current observation: ")[0])
+        self.assertNotIn("posted via", text)
+
+    def test_history_redacts_sensitive_input(self):
+        p = self.invoke(code='await cu.type("api_key=private-value")')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("private-value", str(self.requests[1]))
+        self.assertIn("cu.type([redacted])", str(self.requests[1]))
+
+    def test_repeat_sequence_uses_actions_and_allows_recovery(self):
+        keys = 'await cu.key("shift+f5"); await cu.key("home"); await cu.key("z"); await cu.key("m")'
+        p = self.invoke(code=[keys, 'for k in ["shift+f5","home","z","m"]:\n    await cu.key(k)',
+                              keys, 'await cu.key("escape")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "key shift+f5\nkey home\nkey z\nkey m\n" * 2 + "key escape\n")
+        self.assertIn("Repeated actions without visible progress", str(self.requests[2]))
+        self.assertIn("Repeated action sequence blocked", str(self.requests[3]))
+
+    def test_failed_prefix_and_alternating_sequences(self):
+        p = self.invoke(code=['await cu.key("a"); await cu.key("fail")', 'await cu.key("a")']
+                        + [f'await cu.key("{k}")' for k in "bcbcb"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "key a\n" + "key b\nkey c\n" * 2)
+        self.assertIn("Partial delivery", str(self.requests[1]))
+        self.assertIn("same views twice", str(self.requests[-2]))
+
+    def test_distinct_queries_warn_without_suppressing_input(self):
+        p = self.invoke(code=[f'await cu.type("query {i}"); await cu.key("enter")' for i in range(4)])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions.count("key enter"), 4)
+        self.assertIn("Repeated input pattern", str(self.requests[3]))
+
     def test_repeated_text_requires_navigation(self):
         p = self.invoke(code=['await cu.type("same")'] * 2 + ['await cu.key("enter"); await cu.type("same")'])
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -981,12 +1026,18 @@ await cu.click()""")
 
     def test_unchanged_pointer_attempts_stop_without_replaying(self):
         click = "await cu.move(23, 42); await cu.click()"
-        p = self.invoke(fault="mouse", code=[click, "pass", click, click, click])
+        p = self.invoke(fault="mouse", code=[click, "pass"] + [click] * 4)
         self.assertNotEqual(p.returncode, 0)
-        self.assertEqual(self.actions, "move\nclick left 1\n" * 3)
-        self.assertEqual(len(self.requests), 4)
+        self.assertIn("重复操作被拦截", p.stderr)
+        self.assertEqual(self.actions, "move\nclick left 1\n" * 2 + "move\n" * 3)
         self.assertIn("Same pointer actions repeated", str(self.requests[-1]))
-        self.assertIn("will stop the task", str(self.requests[-1]))
+        self.assertIn("Repeated action sequence blocked", str(self.requests[-1]))
+
+    def test_different_ineffective_pointer_attempts_still_stop(self):
+        p = self.invoke(fault="mouse", code=[
+            "await cu.move(23, 42); await cu." + kind + "()"
+            for kind in ("click", "double_click", "right_click")])
+        self.assertNotEqual(p.returncode, 0)
         self.assertIn("连续 3 轮", p.stderr)
 
     def test_change_resets_stall_counter(self):

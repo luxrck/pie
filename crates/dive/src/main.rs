@@ -144,10 +144,65 @@ impl State {
         self.recent.push_back(note);
     }
 
+    fn record(&mut self, output: &Output, frame: Result<Value, String>) {
+        self.frame = frame;
+        let Ok(current) = &self.frame else { return };
+        let failed = output.status != pie_core::tools::Status::Success;
+        let count = current["completed_calls"].as_u64().unwrap_or(0) as usize;
+        self.refused = if current["blocked"] == true || (failed && count == 0) {
+            self.refused + 1
+        } else {
+            0
+        };
+
+        // commands is a rolling tail. Only attribute actions delivered by this cell.
+        let commands = current["commands"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let delivered = &commands[commands.len().saturating_sub(count)..];
+        let mut actions = delivered
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" → ");
+        if delivered.len() < count {
+            actions = format!(
+                "… ({} earlier actions) → {actions}",
+                count - delivered.len()
+            );
+        }
+        let body = output.body();
+        let detail = if failed {
+            body.lines().last().unwrap_or_default().to_owned()
+        } else {
+            body.lines()
+                .filter(|line| !line.contains(": posted via "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let outcome = match (failed, count) {
+            (true, _) => "Failed",
+            (false, 0) => "Success",
+            _ => "Posted (effect unverified)",
+        };
+        let feedback = current["feedback"].as_str().unwrap_or("");
+        let step = self.step;
+        self.remember(format!(
+            "Step {step} {outcome}: {actions}{}{} {feedback}",
+            if actions.is_empty() { "" } else { " " },
+            brief(&detail)
+        ));
+    }
+
     fn input(&self, task: &str) -> Result<Vec<Message>, String> {
         let mut frame = self.frame.as_ref().map_err(Clone::clone)?.clone();
         let fields = frame.as_object_mut().ok_or("无效的窗口状态")?;
         let image = fields.remove("image");
+        let finish = if fields.get("finished") == Some(&Value::Bool(true)) {
+            "\nYou already called cu.done(). Answer now without any tool calls."
+        } else {
+            ""
+        };
         // Keep pixel dimensions in the local trace, not alongside grid coordinates.
         let grid = fields.get("coordinates").is_some_and(|v| v == "norm1000");
         let units = if grid {
@@ -166,7 +221,7 @@ impl State {
             )
         };
         let text = format!(
-            "Task: {task}{corrections}\nStep {} of {}\nRecent feedback: {}{units}\nCurrent observation: {frame}",
+            "Task: {task}{corrections}\nStep {} of {}\nRecent steps: {}{units}{finish}\nCurrent observation: {frame}",
             self.step,
             self.max_steps,
             json!(self.recent)
@@ -336,7 +391,11 @@ fn registry(
                 let observe = Instant::now();
                 let (output, mut frame) = match reply {
                     Ok(reply) => {
-                        let next = "_snapshot = await _dive.run(_dive.observe_cell())";
+                        let next = if reply["error"].is_string() {
+                            "_dive.failed = True\n_snapshot = await _dive.run(_dive.observe_cell())"
+                        } else {
+                            "_snapshot = await _dive.run(_dive.observe_cell())"
+                        };
                         let frame = control(&host, next, cancel).await
                             .and_then(|v| if v.is_object() { Ok(v) } else { Err("无效的观察结果".into()) })
                             .map_err(|e| format!("窗口观察失败，已停止操作。{e}"));
@@ -366,16 +425,7 @@ fn registry(
                         s.trace = None;
                     }
                 }
-                let body = output.body();
-                let posted = frame.as_ref().is_ok_and(|f| f["completed_calls"].as_u64().unwrap_or(0) > 0);
-                let failed = output.status != pie_core::tools::Status::Success;
-                s.refused = if failed && !posted { s.refused + 1 } else { 0 };
-                let step = s.step;
-                let outcome = if failed { "Failed" } else if posted { "Posted (effect unverified)" } else { "Success" };
-                let detail = if failed { body.lines().last().unwrap_or_default() } else { &body };
-                let feedback = frame.as_ref().ok().and_then(|f| f["feedback"].as_str()).unwrap_or("");
-                s.remember(format!("Step {step} {outcome}: {} {feedback}", brief(detail)));
-                s.frame = frame;
+                s.record(&output, frame);
                 Ok(output)
             })
         }),
@@ -670,8 +720,10 @@ async fn run(mut args: Args, stop: Cancel) -> Result<(), String> {
                         .into(),
                 );
             } else if s.refused >= 3 {
-                s.frame =
-                    Err("连续 3 轮执行失败且没有动作送达，已停止。请检查目标和输入权限。".into());
+                s.frame = Err(
+                    "连续 3 轮执行失败或重复操作被拦截，已停止。请检查任务进展、目标和输入权限。"
+                        .into(),
+                );
             }
             s.frame.as_ref().map_err(Clone::clone)?;
             std::mem::take(&mut s.refresh)
@@ -711,6 +763,13 @@ async fn run(mut args: Args, stop: Cancel) -> Result<(), String> {
             return Err("Skipped: user correction pending.".into());
         }
         let mut s = calls.lock().unwrap();
+        if s.frame.as_ref().is_ok_and(|f| f["finished"] == true) {
+            if !s.requested {
+                s.refused += 1;
+                s.requested = true;
+            }
+            return Err("Task finished. Answer directly without calling cu.".into());
+        }
         if s.requested
             || event.data["name"] != "cu"
             || event.data["arguments"]["code"]

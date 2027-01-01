@@ -69,6 +69,23 @@ fn _cu_screenshot(py: Python<'_>, window: &str, width: Option<i32>) -> PyResult<
     )
 }
 
+#[pyclass(frozen, name = "_CuLuma")]
+struct Luma(cu::Luma);
+
+#[pymethods]
+impl Luma {
+    #[new]
+    fn new(py: Python<'_>, png: &[u8]) -> PyResult<Self> {
+        py.detach(|| cu::Luma::new(png))
+            .map(Self)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn changes(&self, previous: &Self) -> Option<[u32; 4]> {
+        self.0.changes(&previous.0)
+    }
+}
+
 #[pyfunction]
 fn _cu_mask_png(
     py: Python<'_>,
@@ -485,6 +502,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cu_tree, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_screenshot, m)?)?;
     m.add_class::<Controller>()?;
+    m.add_class::<Luma>()?;
     m.add_function(wrap_pyfunction!(_cu_mask_png, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_same_target, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_map, m)?)?;

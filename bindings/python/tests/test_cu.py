@@ -259,7 +259,7 @@ def test_canvas_focus_survives_title_changes(tool_namespace):
         check(observe("* Ice", 500), *args)
 
 
-def test_capture_settling_ignores_png_metadata_only(tool_namespace):
+def test_capture_fingerprint_ignores_png_metadata_only(tool_namespace):
     import zlib
 
     ns = tool_namespace
@@ -277,6 +277,20 @@ def test_capture_settling_ignores_png_metadata_only(tool_namespace):
     stream = fingerprint(chunk(b"sRGB", b"\x00"), 0)
     assert stream == fingerprint(chunk(b"tEXt", b"Comment\0capture"), 0)
     assert stream != fingerprint(b"", 1)
+
+    # Broad +/-2 RGB fluctuations like the Blender viewport must not reset
+    # settling. A local contrast change and resizing must still register.
+    def grid(width, last):
+        header = chunk(b"IHDR", width.to_bytes(4, "big") + bytes.fromhex("000000010802000000"))
+        pixels = b"\0" + bytes([64] * 3 * (width - 1) + [last] * 3)
+        png = b"\x89PNG\r\n\x1a\n" + header + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
+        return cu._rs._CuLuma(png)
+
+    base = grid(8, 64)
+    assert grid(8, 66).changes(base) is None
+    assert grid(8, 70).changes(base) is None
+    assert grid(8, 71).changes(base) == [7, 0, 1, 1]
+    assert grid(9, 64).changes(base) == [0, 0, 9, 1]
 
 
 def test_snapshot_references_have_a_window_and_an_epoch(monkeypatch):

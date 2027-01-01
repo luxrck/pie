@@ -367,6 +367,64 @@ fn capture_png(png: &[u8], expected: Option<(u32, u32)>) -> Result<image::RgbaIm
     )
 }
 
+/// Perceptual comparison for observation only. Pointer targeting still checks
+/// the exact pixels at the destination.
+pub struct Luma {
+    width: u32,
+    height: u32,
+    samples: Vec<u8>,
+}
+
+impl Luma {
+    pub fn new(png: &[u8]) -> Result<Self> {
+        let image = capture_png(png, None)?;
+        let (width, height) = image.dimensions();
+        let (cols, rows) = (width.min(256), height.min(160));
+        let mut samples = Vec::with_capacity((cols * rows) as usize);
+        for j in 0..rows {
+            let y = (2 * j + 1) * height / (2 * rows);
+            for i in 0..cols {
+                let x = (2 * i + 1) * width / (2 * cols);
+                let [r, g, b, _] = image.get_pixel(x, y).0.map(u32::from);
+                samples.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            samples,
+        })
+    }
+
+    /// Bounding box of changed samples in screenshot pixels (x, y, w, h).
+    pub fn changes(&self, old: &Self) -> Option<[u32; 4]> {
+        let (w, h) = (self.width, self.height);
+        if (w, h) != (old.width, old.height) {
+            return Some([0, 0, w, h]);
+        }
+        let (cols, rows) = (w.min(256), h.min(160));
+        let (mut left, mut top, mut right, mut bottom) = (cols, rows, 0, 0);
+        for (index, (&a, &b)) in self.samples.iter().zip(&old.samples).enumerate() {
+            if a.abs_diff(b) > 6 {
+                let (x, y) = (index as u32 % cols, index as u32 / cols);
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x + 1);
+                bottom = bottom.max(y + 1);
+            }
+        }
+        (right > 0).then(|| {
+            let (x, y) = (left * w / cols, top * h / rows);
+            [
+                x,
+                y,
+                (right * w).div_ceil(cols) - x,
+                (bottom * h).div_ceil(rows) - y,
+            ]
+        })
+    }
+}
+
 /// Mask protected desktop rectangles before sharing a window image with a model.
 /// Scale outwards so even a one-point field on a downsampled frame is covered.
 pub fn mask_png(png: &[u8], window: Rect, fields: &[Rect]) -> Result<Vec<u8>> {
