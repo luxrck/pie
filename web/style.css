@@ -1973,3 +1973,329 @@ main header:has(#host:not([hidden])) {
   background: var(--chip);
   border-radius: 8px;
 }
+
+/* iPhone. Only the controls float over the conversation. Text stays on the page. */
+@media (max-width: 740px) {
+  body.ios {
+    --titlebar-height: calc(62px + env(safe-area-inset-top));
+    --safe-bottom: max(12px, env(safe-area-inset-bottom));
+    --overlap: calc(var(--dock-height, 110px) + var(--safe-bottom));
+    --glass: light-dark(rgb(255 255 255 / 68%), rgb(44 44 47 / 72%));
+    --edge: light-dark(#fff, #ffffff38);
+    --rim: light-dark(#1018380b, #0003);
+    --blur: saturate(170%) blur(22px);
+    --lift:
+      inset 0 1px 1px var(--edge), inset 0 -1px 1px #ffffff20, 0 0 0 0.5px var(--rim),
+      0 1px 3px #00000008, 0 5px 18px #16244213;
+    --ink: light-dark(#171719, #f8f8fa);
+    --accent: light-dark(#007aff, #3395ff);
+    --canvas: light-dark(#fff, #101012);
+    --chip: light-dark(#79798912, #eeeeff14);
+    height: var(--viewport-height, 100dvh);
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    font-family: -apple-system, system-ui, sans-serif;
+    font-size: 16px;
+  }
+  .ios.keyboard {
+    --safe-bottom: 8px;
+  }
+  .ios main {
+    position: relative;
+    background:
+      radial-gradient(ellipse 86% 23% at 8% 106%, light-dark(#c6e4ff94, #29447650), transparent),
+      radial-gradient(ellipse 86% 24% at 97% 106%, light-dark(#e6defa99, #442a6860), transparent),
+      var(--canvas);
+  }
+  .ios #scroll {
+    margin-top: calc(-1 * var(--titlebar-height));
+    margin-bottom: calc(-1 * var(--overlap));
+    padding-block: var(--titlebar-height) var(--overlap);
+    scroll-padding-block: var(--titlebar-height) var(--overlap);
+    scrollbar-gutter: auto;
+  }
+  .ios main header {
+    z-index: 1;
+    pointer-events: none;
+    background: linear-gradient(
+      var(--canvas) 20%,
+      color-mix(in srgb, var(--canvas) 88%, transparent) 70%,
+      transparent
+    );
+  }
+  .ios main header > * {
+    pointer-events: auto;
+  }
+  .ios:not(.windows) #title {
+    font-size: 17px;
+    line-height: 23px;
+    letter-spacing: -0.25px;
+  }
+  .ios:not(.windows) #host {
+    font-size: 13px;
+    line-height: 19px;
+    gap: 3px;
+  }
+  .ios #host .down {
+    width: 11px;
+  }
+  .ios:not(.windows) #toolbar {
+    padding-inline: 14px;
+    gap: 8px;
+  }
+  .ios:not(.windows) #toolbar .icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: var(--ink);
+  }
+  .ios:not(.windows).fold #toolbar #new {
+    right: 14px;
+  }
+  .ios:not(.windows) #toolbar svg {
+    width: 22px;
+    height: 22px;
+    stroke-width: 1.9;
+  }
+  .ios.fold #toolbar .icon,
+  .ios #composer,
+  .ios #completions,
+  .ios #panel.menu,
+  .ios #bottom,
+  .ios #activity:not(:empty) {
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+    background: var(--glass);
+    box-shadow: var(--lift);
+    border: 0;
+  }
+  .ios button:active {
+    transform: scale(0.96);
+  }
+  .ios #feed,
+  .ios #outbox,
+  .ios #live {
+    font-size: 17px;
+    line-height: 1.58;
+  }
+  .ios .user {
+    padding: 10px 16px;
+    border-radius: 22px;
+  }
+  .ios #welcome {
+    padding: 12px;
+  }
+  .ios #welcome h1 {
+    font-size: 27px;
+    letter-spacing: -0.5px;
+    margin: 0 0 20px;
+  }
+  .ios .suggestions button {
+    font-size: 14px;
+    min-height: 42px;
+    padding-inline: 14px;
+    border-radius: 24px;
+  }
+  .ios #dock {
+    width: calc(100% - 24px);
+    margin-bottom: var(--safe-bottom);
+  }
+  .ios #composer {
+    border-radius: 31px;
+    padding: 15px 10px 8px 18px;
+  }
+  .ios .draft {
+    font-size: 17px;
+    margin-bottom: 8px;
+  }
+  .ios #input {
+    line-height: 24px;
+    max-height: min(28dvh, 146px);
+  }
+  .ios .controls {
+    margin-left: -9px;
+    gap: 0;
+  }
+  .ios .controls .icon,
+  .ios .controls #cwd,
+  .ios .controls #model {
+    min-width: 40px;
+    height: 42px;
+    color: var(--ink);
+  }
+  .ios .controls #context {
+    color: #32bd5d;
+    min-width: 32px;
+  }
+  .ios .controls #context.warning {
+    color: #ffb900;
+  }
+  .ios .controls #model {
+    font-size: 14px;
+    padding-inline: 5px 9px;
+    max-width: calc(100% - 156px);
+  }
+  .ios .controls svg:not(.down) {
+    width: 21px;
+    height: 21px;
+  }
+  .ios #context svg {
+    width: 16px;
+    height: 16px;
+  }
+  .ios #send {
+    width: 36px;
+    height: 36px;
+    background: #007aff;
+    margin: 0 0 0 3px;
+  }
+  .ios #send:disabled {
+    background: light-dark(#8bbaff, #345581);
+    opacity: 0.65;
+  }
+  .ios #send svg {
+    width: 20px;
+    height: 20px;
+    stroke-width: 2;
+  }
+  .ios #activity:not(:empty) {
+    width: fit-content;
+    max-width: 100%;
+    margin: 0 auto 8px;
+    padding: 6px 12px;
+    border-radius: 18px;
+  }
+  .ios #completions {
+    --option-height: 44px;
+    border-radius: 24px;
+  }
+  .ios #history {
+    border: 0;
+    border-radius: 0 28px 28px 0;
+    background: light-dark(#f8f8facf, #202023df);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+    padding-bottom: var(--safe-bottom);
+  }
+  .ios #shade {
+    background: #0003;
+  }
+  .ios .session {
+    height: 46px;
+    border-radius: 16px;
+  }
+  .ios .session button:first-child {
+    font-size: 16px;
+  }
+  .ios .session .icon {
+    height: 40px;
+  }
+  .ios aside footer {
+    border: 0;
+    padding-top: 6px;
+  }
+  .ios #theme {
+    width: 44px;
+    height: 44px;
+  }
+  .ios footer svg {
+    width: 20px;
+    height: 20px;
+  }
+  .ios #panel.devices,
+  .ios #panel.session-search {
+    border-radius: 32px 32px 0 0;
+    background: light-dark(#f8f8fae0, #1d1d20e8);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+    border: 0;
+    box-shadow:
+      inset 0 1px 1px var(--edge),
+      0 -10px 50px #0001;
+    padding: 22px 16px var(--safe-bottom);
+    max-height: calc(var(--viewport-height, 100dvh) - env(safe-area-inset-top) - 18px);
+    width: 100%;
+    max-width: none;
+    margin: auto 0 0;
+  }
+  .ios #panel.devices .heading {
+    justify-content: center;
+    position: relative;
+    height: 40px;
+  }
+  .ios #panel.devices .heading button {
+    position: absolute;
+    right: 0;
+    border-radius: 50%;
+    background: var(--chip);
+    width: 36px;
+    height: 36px;
+  }
+  .ios #panel.devices .device-row,
+  .ios #panel.devices .device-link {
+    min-height: 50px;
+    border-radius: 16px;
+    font-size: 17px;
+    gap: 13px;
+  }
+  .ios #panel.devices .device-row svg,
+  .ios #panel.devices .device-link svg {
+    width: 20px;
+    height: 20px;
+  }
+  .ios #panel.devices .device-row:has(.check) {
+    background: var(--chip);
+  }
+  .ios #panel.devices .device-row small {
+    font-size: 14px;
+  }
+  .ios #panel.devices .device-row .ssh-tag {
+    font-size: 11px;
+  }
+  .ios #panel.devices .device-content form button {
+    border-radius: 24px;
+    min-height: 46px;
+    font-size: 17px;
+    font-weight: 600;
+  }
+  .ios #panel.devices .device-content input,
+  .ios #panel.devices select,
+  .ios #panel.session-search input,
+  .ios #question input {
+    font-size: 16px;
+    min-height: 42px;
+  }
+  .ios #panel.devices .device-tabs {
+    border-radius: 22px;
+  }
+  .ios #panel.devices .device-tabs button {
+    font-size: 15px;
+    min-height: 34px;
+    border-radius: 20px;
+  }
+  .ios #panel.devices .device-content p {
+    font-size: 14px;
+  }
+  .ios .device-content .row .device-link {
+    font-size: 15px;
+  }
+  .ios #panel.menu {
+    border-radius: 22px;
+  }
+  .ios #panel.menu button:not(.icon) {
+    min-height: 42px;
+    font-size: 16px;
+  }
+  @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+    body.ios {
+      --glass: var(--canvas);
+      --blur: none;
+    }
+    .ios #history,
+    .ios #panel.devices,
+    .ios #panel.session-search,
+    .ios main header {
+      background: var(--canvas);
+    }
+  }
+}

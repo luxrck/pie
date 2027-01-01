@@ -3,9 +3,10 @@
 // Only the local App channel owns device management. A peer's replies are scoped
 // to its own requests, even if two hosts have the same session or request ID.
 const devices = (() => {
-  const mobile =
-    /iPad|iPhone|Android/.test(navigator.userAgent) ||
+  const ios =
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const mobile = ios || /Android/.test(navigator.userAgent);
   const saved = new Map();
   let selected = '',
     local,
@@ -468,6 +469,7 @@ const devices = (() => {
     setup,
     receive: route,
     header,
+    ios,
     mobile,
     get selected() {
       return selected;

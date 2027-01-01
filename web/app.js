@@ -108,7 +108,24 @@ $('theme').onclick = () => {
 };
 systemDark.onchange = applyTheme;
 applyTheme();
-if (desktop && !devices.mobile && navigator.platform.startsWith('Mac')) {
+if (devices.ios) {
+  document.body.classList.add('ios');
+  paths.sidebarClosed = 'M3 7H21M3 15H15';
+  $('new').replaceChildren(icon('write'));
+  const viewport = window.visualViewport;
+  const fit = () => {
+    if (!viewport || viewport.scale !== 1) return;
+    const body = document.body;
+    body.style.setProperty('--viewport-height', viewport.height + 'px');
+    body.classList.toggle('keyboard', innerHeight - viewport.height > 100);
+  };
+  viewport?.addEventListener('resize', fit);
+  fit();
+  // Reserve the actual composer height as the draft and attachment list grow.
+  new ResizeObserver(([size]) => {
+    document.body.style.setProperty('--dock-height', size.target.offsetHeight + 'px');
+  }).observe($('dock'));
+} else if (desktop && navigator.platform.startsWith('Mac')) {
   document.body.classList.add('mac');
   $('voice').hidden = false;
   for (const header of document.querySelectorAll('header, aside'))

@@ -727,6 +727,10 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     const page = await browser.newPage({
       viewport: { width, height: 810 },
       hasTouch: width < 500,
+      userAgent:
+        width < 500
+          ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'
+          : undefined,
     });
     page.setDefaultTimeout(6000);
     page.on('pageerror', (e) => errors.push(e.message));
@@ -770,6 +774,13 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   }
   const mac = await app(1120),
     phone = await app(390);
+  assert.equal(await mac.locator('body.ios').count(), 0);
+  const backdrop = () => phone.locator('#composer').evaluate((el) => getComputedStyle(el).backdropFilter);
+  assert.match(await backdrop(), /blur/);
+  assert.equal((await phone.locator('#new').boundingBox()).width, 44);
+  await phone.emulateMedia({ contrast: 'more' });
+  assert.equal(await backdrop(), 'none');
+  await phone.emulateMedia({ contrast: 'no-preference' });
   await mac.click('#new');
   await mac.waitForSelector('.session');
   await mac.fill('#input', 'Mac draft');

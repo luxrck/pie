@@ -41,6 +41,8 @@ cargo build -p pie -p pie-app
 
 ### iOS
 
+iPhone 竖屏下，导航按钮、输入框、侧栏和设备面板使用 WebKit 的半透明背景与模糊效果。开启「降低透明度」或「增强对比度」时，界面改用实色。键盘弹出时，输入框跟随可视区域上移。
+
 在安装了 Xcode、Tauri 2 CLI 和对应 Rust target 的 Mac 上，从 `crates/app` 运行 `cargo tauri ios init` 生成本地工程，再用 `cargo tauri ios dev` 选择设备。真机需要开发签名和开发者模式。只编译 Rust 库可在仓库根目录运行：
 
 ```sh
