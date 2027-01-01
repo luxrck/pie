@@ -418,17 +418,20 @@ const devices = (() => {
       button('拒绝', () => confirm(false)),
     );
   }
-  async function pair() {
+  function pair() {
     const box = mobile ? sheet('本机配对码', { back: true }) : tabs(false);
-    const area = node('div', null, 'device-code');
-    const note = node('p', '配对后双方可操作会话和执行工具。');
-    box.append(area, note);
-    if (!mobile) box.append(link('配对', 'scan', scan));
+    const area = node('div', null, 'device-code invitation');
+    box.append(area);
+    return issue(box, area);
+  }
+  async function issue(box, area) {
+    const note = mobile ? null : node('p', '配对后双方可操作会话和执行工具。');
+    if (note) box.append(note, link('配对', 'scan', scan));
     try {
       const { code, width, cells, relay } = await rpc('device/code');
       const expire = () => rpc('device/expire', { code }).catch(() => {});
-      if (!box.isConnected || !p.open) return expire();
-      if (relay) note.append(' 已启用跨网配对，直连不可用时通过加密中继连接。');
+      if (!area.isConnected || !p.open) return expire();
+      if (relay) note?.append(' 已启用跨网配对，直连不可用时通过加密中继连接。');
       invite = code;
       pairing = { box, outgoing: false };
       const canvas = node('canvas');
@@ -440,21 +443,47 @@ const devices = (() => {
       for (let i = 0; i < cells.length; i++)
         if (cells[i] === '1')
           ctx.fillRect((4 + (i % width)) * 6, (4 + Math.floor(i / width)) * 6, 6, 6);
-      area.append(
-        canvas,
-        node('strong', code.slice(-6).match(/.{3}/g).join(' '), 'pair-code'),
-        node('small', '2 分钟有效 · 请勿分享二维码或数字'),
-      );
-      const timer = setTimeout(() => {
-        area.replaceChildren(link('配对码已过期，重新生成', 'retry', pair));
-        invite = null;
-      }, 120000);
-      cleanup = () => {
+      const digits = node('strong', code.slice(-6).match(/.{3}/g).join(' '), 'pair-code');
+      area.replaceChildren(canvas, digits);
+      const duration = 120000;
+      const deadline = Date.now() + duration;
+      const ring = mobile && $('context').querySelector('svg').cloneNode(true);
+      if (ring) digits.append(ring);
+      else area.append(node('small', '2 分钟有效 · 请勿分享二维码或数字'));
+      let timer;
+      const stop = () => {
         clearTimeout(timer);
+        document.removeEventListener('visibilitychange', tick);
+      };
+      const tick = () => {
+        // A verification request replaces the QR view. Never renew over it.
+        if (!area.isConnected || !p.open) return stop();
+        clearTimeout(timer);
+        if (document.hidden) return;
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          if (ring) {
+            ring.lastElementChild.setAttribute('stroke-dashoffset', 100 * (1 - remaining / duration));
+            digits.setAttribute('aria-label', digits.textContent + '，剩余 ' + Math.ceil(remaining / 1000) + ' 秒');
+          }
+          timer = setTimeout(tick, mobile ? Math.min(1000, remaining) : remaining);
+          return;
+        }
+        stop();
+        invite = pairing = null;
+        if (!mobile) return area.replaceChildren(link('配对码已过期，重新生成', 'retry', pair));
+        area.replaceChildren();
+        issue(box, area);
+      };
+      document.addEventListener('visibilitychange', tick);
+      tick();
+      cleanup = () => {
+        stop();
         expire();
       };
     } catch (e) {
-      if (!area.hasChildNodes()) area.remove();
+      if (!area.isConnected || !p.open) return;
+      area.replaceChildren(link('重新生成', 'retry', pair));
       error(box, e);
     }
   }

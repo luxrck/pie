@@ -1074,6 +1074,34 @@ body.resizing {
   border-radius: 12px;
   overflow-wrap: anywhere;
 }
+#toast:has(.usage) {
+  display: flex;
+  align-items: center;
+  padding: 10px 17px;
+  border-radius: 24px;
+  background: light-dark(#1d1d20f0, #f4f4f4f0);
+  font-size: 14px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  animation: usage 2.5s ease both;
+}
+#toast .usage {
+  font-weight: 560;
+  flex: none;
+}
+#toast .usage + span {
+  border-left: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  margin-left: 11px;
+  padding-left: 11px;
+  font-size: 13.5px;
+  line-height: 15px;
+  opacity: .9;
+}
+@keyframes usage {
+  0%, 100% { opacity: 0; translate: 0 4px; }
+  7%, 92% { opacity: 1; translate: 0 0; }
+}
 #rename {
   width: min(440px, 100%);
   font-size: 14px;
@@ -1890,6 +1918,34 @@ main header:has(#host:not([hidden])) {
   white-space: nowrap;
   user-select: text;
   -webkit-user-select: text;
+}
+.mobile .device-code.invitation {
+  padding: 6px 0 16px;
+  gap: 14px;
+  min-height: 284px;
+  align-content: center;
+}
+.mobile .device-code canvas {
+  width: min(212px, 100%);
+  border-radius: 17px;
+}
+.mobile .device-code .pair-code {
+  position: relative;
+  font-size: 28px;
+  font-weight: 570;
+  line-height: 36px;
+}
+.pair-code svg {
+  position: absolute;
+  left: calc(100% + 13px);
+  top: 8px;
+  width: 20px;
+  height: 20px;
+  color: var(--accent);
+  stroke-width: 1.8;
+}
+.pair-code circle:first-child {
+  stroke: var(--border);
 }
 .devices video {
   width: 100%;

@@ -164,18 +164,36 @@ test('Framework7 keeps the mobile toolbar fixed while the keyboard and push pane
   await page.waitForFunction(() => getComputedStyle($('welcome')).scale === '0.92');
   assert.deepEqual(await toolbar(), initial);
   assert.ok((await page.locator('#composer').boundingBox()).y < before.y - 300);
+  await page.fill('#input', 'draft');
+  await page.tap('#context');
+  assert.equal(await page.locator('#toast').innerText(), '暂无上下文用量');
+  assert.equal(await page.locator('dialog[open]').count(), 0);
+  assert.ok(await page.evaluate(() => document.activeElement === $('input')));
+  await page.tap('#context');
+  assert.ok(await page.isHidden('#toast'));
+  await page.evaluate(() => updateContext({ context_tokens: 48640, context_window: 128000 }));
+  await page.tap('#context');
+  assert.equal(await page.innerText('#toast strong'), '上下文 38%');
+  assert.equal(await page.innerText('#toast span'), '48.6K / 128K tokens');
+  const toast = await page.locator('#toast').boundingBox();
+  assert.ok(toast.y + toast.height < (await page.locator('#composer').boundingBox()).y);
+  assert.equal(await page.inputValue('#input'), 'draft');
+  assert.ok(await page.evaluate(() => document.activeElement === $('input')));
+  await page.locator('#toast').waitFor({ state: 'hidden', timeout: 4000 });
+  await page.evaluate(() => updateContext({ context_tokens: 96000, context_window: 128000 }));
+  assert.ok(await page.isVisible('#context.warning'));
   await page.evaluate(() => {
     delete visualViewport.height;
     visualViewport.dispatchEvent(new Event('resize'));
   });
   await page.waitForFunction(() => document.body.offsetHeight === 810);
   await page.waitForFunction(() => getComputedStyle($('welcome')).scale === 'none');
-  await page.evaluate(() => $('sidebar').click());
+  await page.tap('#sidebar');
   assert.ok(await page.isVisible('#sidebar'));
   await page.waitForFunction(() => {
     const drawer = $('history').getBoundingClientRect();
     const main = document.querySelector('main').getBoundingClientRect();
-    return Math.abs(drawer.x) < 1 && Math.abs(drawer.right - main.x) < 1 && Math.abs(main.width - innerWidth) < 0.01;
+    return drawer.width > 0 && Math.abs(drawer.x) < 1 && Math.abs(drawer.right - main.x) < 1 && Math.abs(main.width - innerWidth) < 0.01;
   });
   assert.ok((await page.locator('#composer').boundingBox()).x > 300);
   await page.mouse.click(365, 420);
@@ -1229,6 +1247,33 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.waitForSelector('.pair-code');
   assert.equal(await phone.locator('.device-content').evaluate(el => getComputedStyle(el).animationName),
     'ios-page-next-to-current');
+  assert.match((await phone.innerText('.device-content')).trim(), /^\d{3} \d{3}$/);
+  const localQR = phone.locator('.invitation canvas');
+  const digits = phone.locator('.pair-code');
+  const arc = phone.locator('.pair-code circle:last-child');
+  await phone.locator('.device-content').evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+  const qrBounds = await localQR.boundingBox();
+  const pinBounds = await digits.boundingBox();
+  assert.equal(Math.round(qrBounds.width), 212);
+  assert.ok(Math.abs(qrBounds.x + qrBounds.width / 2 - pinBounds.x - pinBounds.width / 2) < 1);
+  assert.ok((await arc.boundingBox()).x > pinBounds.x + pinBounds.width);
+  // Simulate returning from the background halfway through and after expiry.
+  const oldQR = await localQR.elementHandle();
+  await phone.evaluate(() => {
+    const now = Date.now();
+    Date.now = () => now + 60000;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.ok(Math.abs(Number(await arc.getAttribute('stroke-dashoffset')) - 50) < 2);
+  await phone.evaluate(() => {
+    const now = Date.now();
+    Date.now = () => now + 61000;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await oldQR.waitForElementState('hidden');
+  await localQR.waitFor();
+  assert.ok(Number(await arc.getAttribute('stroke-dashoffset')) < 2);
+  assert.equal(await phone.locator('.invitation canvas').count(), 1);
   await back(phone).tap();
   assert.equal(await phone.locator('.device-content').evaluate(el => getComputedStyle(el).animationName),
     'ios-page-previous-to-current');

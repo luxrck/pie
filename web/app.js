@@ -120,6 +120,16 @@ document.addEventListener('taphold', (e) => {
 });
 if (devices.mobile) {
   document.body.classList.add('mobile');
+  const ring = $('context');
+  ring.removeAttribute('aria-haspopup');
+  ring.onmousedown = (e) => e.preventDefault();
+  // WKWebView dismisses the keyboard on a synthesized tap even with pointerdown cancelled.
+  ring.ontouchend = (e) => {
+    if (document.activeElement !== $('input') || !e.cancelable) return;
+    e.preventDefault();
+    const { clientX, clientY } = e.changedTouches[0];
+    if (ring.contains(document.elementFromPoint(clientX, clientY))) ring.click();
+  };
   $('new').before($('theme'));
   $('search').hidden = true;
   $('history-filter').hidden = false;
@@ -213,11 +223,15 @@ if (devices.mobile) {
 }
 
 let connection = '正在连接…';
-function warn(error) {
-  $('toast').textContent = error.message || String(error);
-  $('toast').hidden = false;
+function toast(duration, ...content) {
+  const el = $('toast');
+  el.replaceChildren(...content);
+  el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ($('toast').hidden = true), 5500);
+  toastTimer = setTimeout(() => (el.hidden = true), duration);
+}
+function warn(error) {
+  toast(5500, error.message || String(error));
 }
 function action(fn) {
   return (...args) =>
@@ -1709,8 +1723,21 @@ function updateContext(s) {
   ring.setAttribute('aria-label', label);
   ring.classList.toggle('warning', pct >= 75);
   ring.querySelector('circle:last-child').setAttribute('stroke-dashoffset', 100 - pct);
+  if (!devices.mobile) return;
+  ring.onclick = () => {
+    if ($('toast').matches(':not([hidden]):has(.usage)')) {
+      $('toast').hidden = true;
+      return;
+    }
+    if (!known) return toast(2500, node('strong', '暂无上下文用量', 'usage'));
+    const { format } = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+    toast(2500,
+      node('strong', `上下文 ${Number(percent)}%`, 'usage'),
+      node('span', `${format(used)} / ${format(limit)} tokens`),
+    );
+  };
 }
-$('context').onclick = action(() => {
+if (!devices.mobile) $('context').onclick = action(() => {
   if (current && !current.turn_id && !current.sending) return commands.status(current);
   // 回合进行中 session/usage 会返回 busy，显示最近一次上报的快照。
   const box = panel('上下文与用量');
