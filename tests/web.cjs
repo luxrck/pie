@@ -239,7 +239,7 @@ test('Framework7 moves the mobile toolbar with the conversation but not the keyb
   assert.ok(await page.isVisible('#sidebar'));
   assert.equal(await page.locator('#composer').evaluate(el => getComputedStyle(el).backdropFilter), 'none');
   await page.emulateMedia({ contrast: 'no-preference', colorScheme: 'dark' });
-  assert.match(await page.locator('#composer').evaluate(el => getComputedStyle(el).backdropFilter), /blur/);
+  assert.match(await page.locator('#composer').evaluate(el => getComputedStyle(el).backgroundColor), /^rgb\(/);
   assert.deepEqual(await toolbar(), initial);
   await page.waitForFunction(() => document.documentElement.classList.contains('dark'));
   // System appearance follows UIKit until the user explicitly overrides it.
@@ -998,7 +998,14 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
           invoke: async (method, args) => {
             if (method === 'connect') window.events = args.events;
             else if (method === 'send') await window.writeRpc(args.message);
-            else if (method === 'pair_input') {
+            else if (method === 'model_settings') {
+              return { base_url: 'https://api.example.org', model: 'deepseek-flash', has_key: true };
+            } else if (method === 'test_provider') {
+              if (args.provider.api_key !== 'test-only') throw '认证失败，请检查 API Key';
+              return ['deepseek-flash', 'deepseek-v4-pro'];
+            } else if (method === 'save_provider') {
+              window.savedProvider = args.provider;
+            } else if (method === 'pair_input') {
               window.pairOpened = (window.pairOpened || 0) + 1;
               return window.pairResult ?? null;
             }
@@ -1048,6 +1055,13 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     window.visualViewport.dispatchEvent(new Event('resize'));
   });
   await phone.waitForFunction(() => document.body.offsetHeight === 810);
+  await phone.tap('#model');
+  for (const selector of ['#composer', '#panel.reasoning']) {
+    const bg = await phone.locator(selector).evaluate(el => getComputedStyle(el).backgroundColor);
+    assert.match(bg, /^rgb\(/, selector + ' must be opaque');
+  }
+  await phone.keyboard.press('Escape');
+  await phone.waitForSelector('#panel', { state: 'hidden' });
   const glass = () => phone.locator('#composer').evaluate(el => getComputedStyle(el).boxShadow);
   assert.notEqual(await glass(), 'none');
   assert.equal((await phone.locator('#new').boundingBox()).width, 44);
@@ -1292,6 +1306,32 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   const deviceRows = phone.locator('.device-item');
   const deviceIds = () => deviceRows.evaluateAll(rows => rows.map(row => row.dataset.id));
   const [, remote] = await deviceIds();
+  const settings = phone.getByRole('button', { name: '本机模型设置', exact: true });
+  assert.equal(await settings.count(), 1);
+  await settings.click();
+  const key = phone.getByLabel('API Key', { exact: true });
+  const base = phone.getByLabel('Base URL', { exact: true });
+  assert.equal(await key.inputValue(), '');
+  assert.match(await key.getAttribute('placeholder'), /^•+$/);
+  await base.fill('https://other.example.org/v1/');
+  assert.doesNotMatch(await key.getAttribute('placeholder'), /•/);
+  await phone.getByText('测试连接', { exact: true }).click();
+  await phone.getByText('认证失败，请检查 API Key').waitFor();
+  await key.fill('test-only');
+  await phone.getByText('测试连接', { exact: true }).click();
+  await phone.getByText('连接成功', { exact: true }).waitFor();
+  await phone.locator('.provider > button').first().click();
+  await phone.locator('.provider-list').getByText('DeepSeek V4 Pro').click();
+  await phone.getByRole('button', { name: '保存本机模型设置' }).click();
+  await deviceRows.first().waitFor();
+  assert.deepEqual(await phone.evaluate(() => window.savedProvider), {
+    base_url: 'https://other.example.org/v1', api_key: 'test-only', model: 'deepseek-v4-pro',
+  });
+  assert.equal(await phone.evaluate(() => initialized.get('').defaults.model), 'deepseek-v4-pro');
+  assert.equal(await phone.evaluate(() => devices.selected), remote);
+  assert.notEqual(await phone.evaluate(() => defaults.model), 'deepseek-v4-pro');
+  assert.equal(await phone.inputValue('#input'), 'remote draft');
+  assert.equal(await phone.evaluate(() => JSON.stringify(localStorage).includes('test-only')), false);
   const handle = deviceRows.nth(1).locator('.icon');
   await handle.waitFor();
   await phone.evaluate(() => Promise.all($('panel').getAnimations().map(a => a.finished)));

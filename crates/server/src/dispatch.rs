@@ -74,6 +74,7 @@ pub(super) struct Connection {
     options: Arc<Options>,
     pub output: Output,
     uploads: super::attachments::Uploads,
+    generation: u64,
     models: Option<pie_core::ModelCatalog>,
     closing: tokio::task::JoinSet<()>,
     initialized: bool,
@@ -94,6 +95,7 @@ impl Connection {
             options,
             output,
             uploads: Default::default(),
+            generation: 0,
             models: Default::default(),
             closing: Default::default(),
             initialized: false,
@@ -122,7 +124,7 @@ impl Connection {
                     Value::Bool(b) => Answer::Value(b.to_string()),
                     _ => Answer::Cancelled,
                 };
-                for live in self.options.sessions.lock_ok().values() {
+                for live in self.options.runtime.lock_ok().sessions.values() {
                     if live
                         .view
                         .lock_ok()
@@ -165,7 +167,14 @@ impl Connection {
         let opts = &self.options;
         let store = &opts.storage;
         let client = self.output.id;
-        let mut sessions = opts.sessions.lock_ok();
+        let mut runtime = opts.runtime.lock_ok();
+        if self.generation != runtime.generation {
+            self.models = None;
+            self.generation = runtime.generation;
+        }
+        let super::Runtime {
+            config, sessions, ..
+        } = &mut *runtime;
         let find = |sid: &str| {
             sessions
                 .get(sid)
@@ -186,8 +195,8 @@ impl Connection {
                 return Ok(Some(json!({
                     "protocol_version":1,"server":"pie","version":env!("CARGO_PKG_VERSION"),
                     "defaults":{
-                        "model":opts.config.model,"cwd":opts.config.effective_cwd().to_string_lossy(),
-                        "follow_up":opts.config.follow_up,"thinking":opts.config.reasoning_effort(),
+                        "model":config.model,"cwd":config.effective_cwd().to_string_lossy(),
+                        "follow_up":config.follow_up,"thinking":config.reasoning_effort(),
                         "thinking_levels":pie_core::config::reasoning_levels().collect::<Vec<_>>()
                     },
                     "events":Topic::public().collect::<Vec<_>>(),"capabilities":{
@@ -234,7 +243,7 @@ impl Connection {
                     None
                 };
                 if method == "session/delete" {
-                    let guard = live.map(Live::idle_for_delete).transpose()?;
+                    let guard = live.map(Live::exclusive).transpose()?;
                     #[cfg(windows)]
                     let mut guard = guard;
                     #[cfg(windows)]
@@ -297,7 +306,7 @@ impl Connection {
                         json!({"session_id":sid,"title":s.session.title})
                     }));
                 }
-                let (mut s, _lease) = self.load_stored(sid)?;
+                let (mut s, _lease) = self.load_stored(sid, config)?;
                 let before = s.session.title.clone();
                 s.rename(title)?;
                 if s.session.title != before {
@@ -327,7 +336,7 @@ impl Connection {
                         guard = live.idle()?;
                         &mut *guard
                     } else {
-                        stored = self.load_stored(sid)?;
+                        stored = self.load_stored(sid, config)?;
                         &mut stored.0
                     };
                     let child = parent
@@ -355,11 +364,10 @@ impl Connection {
                     } else {
                         (pie_core::Attach::New, "new")
                     };
-                    let llm =
-                        pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
+                    let llm = pie_core::llm::LlmClient::new(config).map_err(|e| e.to_string())?;
                     let session = attach.open(
                         pie_core::Host::Server,
-                        &opts.config,
+                        config,
                         store,
                         llm,
                         opts.registry.clone(),
@@ -389,7 +397,7 @@ impl Connection {
                         .config
                         .effective_cwd()
                 } else {
-                    opts.config.effective_cwd()
+                    config.effective_cwd()
                 };
                 let out = self.output.clone();
                 let id = id.clone();
@@ -483,13 +491,11 @@ impl Connection {
                 return Ok(None);
             }
             "model/list" => {
-                if cfg!(any(target_os = "ios", target_os = "android"))
-                    && opts.config.api_key.is_empty()
+                if cfg!(any(target_os = "ios", target_os = "android")) && config.api_key.is_empty()
                 {
                     return Ok(Some(json!({"models":[],"thinking_levels":{}})));
                 }
-                let client =
-                    pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
+                let client = pie_core::llm::LlmClient::new(config).map_err(|e| e.to_string())?;
                 let out = self.output.clone();
                 let id = id.clone();
                 let cache = pie_core::ModelCatalog::default();
@@ -628,7 +634,7 @@ impl Connection {
                 json!({"accepted":true})
             }
             "session/usage" => json!({"report": pie_core::commands::status(&*live()?.idle()?)}),
-            "task/create" => live()?.create_task(&opts.config, store, p)?,
+            "task/create" => live()?.create_task(config, store, p)?,
             "task/info" | "task/history" => {
                 let path = live()?.path.clone();
                 let view = live()?.view.clone();
@@ -650,7 +656,7 @@ impl Connection {
                 live()?.control(method, p, required(p, "target")?)?
             }
             "inbox/send" if p.get("target").is_some() => live()?.deliver(
-                &opts.config,
+                config,
                 store,
                 p,
                 required(p, "target")?,
@@ -765,14 +771,18 @@ impl Connection {
 
     // Sidebar actions need a consistent journal, without publishing a running
     // session or holding its lease after the action completes.
-    fn load_stored(&self, sid: &str) -> Result<(pie_core::Pie, pie_core::session::Lease), String> {
+    fn load_stored(
+        &self,
+        sid: &str,
+        config: &pie_core::config::Config,
+    ) -> Result<(pie_core::Pie, pie_core::session::Lease), String> {
         let path = self.stored_path(sid)?;
         let lease = pie_core::session::Session::acquire_lease(&path)?;
         let opts = &self.options;
-        let llm = pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
+        let llm = pie_core::llm::LlmClient::new(config).map_err(|e| e.to_string())?;
         let s = pie_core::Attach::Saved(&path).open(
             pie_core::Host::Detached,
-            &opts.config,
+            config,
             &opts.storage,
             llm,
             opts.registry.clone(),
@@ -782,7 +792,7 @@ impl Connection {
 
     pub async fn shutdown(mut self) {
         self.output.stop.cancel();
-        for live in self.options.sessions.lock_ok().values() {
+        for live in self.options.runtime.lock_ok().sessions.values() {
             live.view.lock_ok().detach(self.output.id);
         }
         while self.closing.join_next().await.is_some() {}

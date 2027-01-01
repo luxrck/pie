@@ -93,6 +93,15 @@ impl Drop for Pie {
 }
 
 impl Pie {
+    /// 切换服务地址或账号，保留对话、工具、UI 和当前模型。
+    pub fn provider(&mut self, base_url: &str, api_key: &str) {
+        base_url.clone_into(&mut self.config.base_url);
+        api_key.clone_into(&mut self.config.api_key);
+        self.llm.provider(&self.config);
+        self.apply_model();
+        self.bus.set_ctx(self.ctx());
+    }
+
     /// 宿主可以在请求发出时传入共享列表，等待期间仍能开始对话。
     /// 传入 None 清除失败的预取，让后续请求按需重试。
     pub fn catalog(&mut self, catalog: Option<ModelCatalog>) {

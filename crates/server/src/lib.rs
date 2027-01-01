@@ -19,9 +19,15 @@ use tokio::{
     sync::mpsc,
 };
 
-struct Options {
-    sessions: std::sync::Mutex<std::collections::BTreeMap<String, manager::Live>>,
+#[derive(Default)]
+struct Runtime {
+    sessions: std::collections::BTreeMap<String, manager::Live>,
     config: Config,
+    generation: u64,
+}
+
+struct Options {
+    runtime: std::sync::Mutex<Runtime>,
     storage: pie_core::Storage,
     registry: Registry,
     max_steps: Option<usize>,
@@ -106,8 +112,11 @@ pub async fn run(
 ) -> Result<(), String> {
     registry.configure(&config)?;
     let options = Arc::new(Options {
-        sessions: Default::default(),
-        config,
+        runtime: Runtime {
+            config,
+            ..Default::default()
+        }
+        .into(),
         storage,
         registry,
         max_steps,
@@ -149,26 +158,82 @@ pub async fn run(
 
 type Channel = (mpsc::Sender<String>, mpsc::Receiver<String>);
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub fn mobile(root: std::path::PathBuf, workspace: std::path::PathBuf) -> Result<Channel, String> {
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+pub struct Mobile {
+    pub tx: mpsc::Sender<String>,
+    options: Arc<Options>,
+}
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+pub fn mobile(
+    root: std::path::PathBuf,
+    workspace: std::path::PathBuf,
+    setup: impl FnOnce(&mut Config),
+) -> Result<(Mobile, mpsc::Receiver<String>), String> {
     // Keep device credentials and session logs outside the user-visible workspace.
     let storage = pie_core::Storage::at(root.clone());
     let layers = pie_core::Storage::at_split(&workspace, root);
     let mut config = Config::load_in(&layers).map_err(|e| e.to_string())?;
     config.cwd = Some(workspace);
+    setup(&mut config);
     let mut registry = Registry::empty(config.tool_defaults());
     registry.configure(&config)?;
-    host(
-        Arc::new(Options {
+    let options = Arc::new(Options {
+        runtime: Runtime {
             config,
-            storage,
-            registry,
-            sessions: Default::default(),
-            max_steps: None,
-            stream: true,
-        }),
-        true,
-    )
+            ..Default::default()
+        }
+        .into(),
+        storage,
+        registry,
+        max_steps: None,
+        stream: true,
+    });
+    let (tx, rx) = host(options.clone(), true)?;
+    Ok((Mobile { tx, options }, rx))
+}
+
+// Local host only. Paired clients never have an RPC for reading or replacing credentials.
+#[cfg(any(target_os = "ios", test))]
+impl Mobile {
+    pub fn config(&self) -> Config {
+        use pie_core::frontend::LockExt;
+        self.options.runtime.lock_ok().config.clone()
+    }
+
+    pub fn configure(
+        &self,
+        config: &Config,
+        persist: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        use pie_core::frontend::LockExt;
+        let mut runtime = self.options.runtime.lock_ok();
+        let provider =
+            runtime.config.base_url != config.base_url || runtime.config.api_key != config.api_key;
+        let mut idle = Vec::new();
+        if provider {
+            for live in runtime.sessions.values() {
+                idle.push((
+                    live,
+                    live.exclusive()
+                        .map_err(|_| "本机任务正在运行，请结束后再更换服务")?,
+                ));
+            }
+        }
+        persist()?;
+        for (live, mut pie) in idle {
+            pie.provider(&config.base_url, &config.api_key);
+            if runtime.config.base_url != config.base_url {
+                pie.model(&config.model);
+            }
+            live.view.lock_ok().refresh(&pie);
+        }
+        if provider {
+            runtime.generation += 1;
+        }
+        runtime.config.clone_from(config);
+        Ok(())
+    }
 }
 
 fn host(options: Arc<Options>, app: bool) -> Result<Channel, String> {
@@ -289,8 +354,13 @@ pub async fn attach(storage: &pie_core::Storage) -> Option<std::io::Result<()>> 
 
 impl Options {
     async fn shutdown(&self) {
-        let sessions =
-            std::mem::take(&mut *self.sessions.lock().unwrap_or_else(|e| e.into_inner()));
+        let sessions = std::mem::take(
+            &mut self
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions,
+        );
         for live in sessions.values() {
             live.stop()
         }
@@ -300,4 +370,77 @@ impl Options {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_provider_update_is_atomic_and_private() {
+    use pie_core::frontend::LockExt;
+    let root = std::env::temp_dir().join(format!("pie-provider-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&root).unwrap();
+    let config = Config {
+        cwd: Some(root.clone()),
+        api_key: "old-credential".into(),
+        ..Default::default()
+    };
+    let options = Arc::new(Options {
+        storage: pie_core::Storage::at(root.clone()),
+        registry: Registry::empty(config.tool_defaults()),
+        runtime: Runtime {
+            config,
+            ..Default::default()
+        }
+        .into(),
+        stream: true,
+        max_steps: None,
+    });
+    let (tx, mut rx) = host(options.clone(), false).unwrap();
+    let mobile = Mobile { tx, options };
+    for (id, method) in [(1, "initialize"), (2, "session/new")] {
+        let req = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":{}});
+        mobile.tx.send(req.to_string()).await.unwrap();
+        loop {
+            let line = rx.recv().await.unwrap();
+            assert!(!line.contains("old-credential"));
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == id {
+                assert!(msg["result"].is_object(), "{msg}");
+                break;
+            }
+        }
+    }
+    let mut next = mobile.config();
+    next.api_key = "new-credential".into();
+    next.base_url = "https://example.invalid/v1".into();
+    next.model = "test-model".into();
+    let session = || {
+        mobile
+            .options
+            .runtime
+            .lock_ok()
+            .sessions
+            .values()
+            .next()
+            .unwrap()
+            .idle()
+            .unwrap()
+    };
+    let busy = session();
+    assert!(mobile.configure(&next, || panic!("busy")).is_err());
+    drop(busy);
+    assert!(mobile.configure(&next, || Err("keychain".into())).is_err());
+    assert_eq!(mobile.config().api_key, "old-credential");
+    assert_eq!(session().config.api_key, "old-credential");
+    mobile.configure(&next, || Ok(())).unwrap();
+    assert_eq!(mobile.config().model, next.model);
+    assert_eq!(session().config.api_key, next.api_key);
+    assert_eq!(session().llm.model, next.model);
+    next.model = "new-default".into();
+    mobile.configure(&next, || Ok(())).unwrap();
+    assert_eq!(session().llm.model, "test-model");
+    drop(mobile);
+    while let Some(line) = rx.recv().await {
+        assert!(!line.contains("new-credential"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

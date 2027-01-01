@@ -49,6 +49,17 @@ pub(super) fn default_retry(max_retries: u32, attempt: u32, e: &LlmError) -> Ret
     }
 }
 
+impl super::LlmClient {
+    pub(crate) fn provider(&mut self, config: &Config) {
+        let http = std::sync::Arc::make_mut(&mut self.http);
+        http.base_url = config.base_url.trim_end_matches('/').to_owned();
+        http.api_key.clone_from(&config.api_key);
+        // Uploaded file IDs belong to the old endpoint and account.
+        self.files = super::FileManager::new(self.http.clone(), config.files.clone());
+        self.catalog = None;
+    }
+}
+
 impl HttpClient {
     pub fn new(config: &Config) -> Result<Self, LlmError> {
         // TLS 的 crypto provider 只用 ring（reqwest 0.13 默认是 aws-lc-rs，要多一套 cmake/NASM 构建）；

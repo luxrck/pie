@@ -1,3 +1,4 @@
+pub(crate) mod settings;
 use std::path::PathBuf;
 use tauri::Manager;
 

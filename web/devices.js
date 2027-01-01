@@ -318,6 +318,7 @@ const devices = (() => {
           };
         }
         row.append(b);
+        if (!id && ios && desktop) row.append(iconButton('gear', '本机模型设置', settings));
         if (all.size > 1) {
           const grip = iconButton('grip', '移动 ' + d.name, () => {});
           grip.classList.add('sortable-handler');
@@ -339,6 +340,180 @@ const devices = (() => {
     };
     chooser();
   }
+
+  // Credentials only travel through the local app bridge, even while viewing a peer.
+  async function settings() {
+    // Populate before the sheet measures the next page for its height transition.
+    const drawerList = p.querySelector('.device-list');
+    const initial = await desktop.invoke('model_settings').catch(() => null);
+    if (!drawerList?.isConnected || !p.open) return;
+    const box = sheet('本机模型设置', { back: true });
+    box.classList.add('provider');
+    const note = node('small');
+    note.setAttribute('role', 'status');
+    if (!initial) {
+      note.textContent = '无法读取本机配置，请返回重试';
+      box.append(note);
+      return;
+    }
+
+    function field(label, value, type) {
+      const input = node('input');
+      input.type = type;
+      input.value = value;
+      input.setAttribute('aria-label', label);
+      input.autocapitalize = 'off';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.setAttribute('autocorrect', 'off');
+      return input;
+    }
+    const url = field('Base URL', initial.base_url, 'url');
+    const key = field('API Key', '', 'password');
+    const eye = iconButton('eye', '显示新密钥', () => reveal(key.type === 'password'));
+    function reveal(show) {
+      key.type = show ? 'text' : 'password';
+      eye.title = show ? '隐藏新密钥' : '显示新密钥';
+      eye.setAttribute('aria-label', eye.title);
+      eye.replaceChildren(icon(show ? 'eyeOff' : 'eye'));
+    }
+    let model = initial.model, models, revision = 0;
+    const address = () => url.value.trim().replace(/\/+$/, '');
+    const values = () => ({ provider: { base_url: address(), api_key: key.value.trim(), model } });
+    const test = button('测试连接', () => check());
+    function resetTest() {
+      revision++;
+      models = null;
+      test.disabled = false;
+      test.textContent = '测试连接';
+      note.textContent = '';
+      key.placeholder = initial.has_key && address() === initial.base_url ? '••••••••••••' : '请输入密钥';
+      eye.disabled = !key.value;
+    }
+    url.oninput = () => {
+      key.value = '';
+      reveal(false);
+      resetTest();
+    };
+    key.oninput = resetTest;
+    resetTest();
+
+    async function check(list) {
+      const serial = ++revision;
+      test.disabled = true;
+      test.textContent = '正在测试…';
+      note.textContent = list ? '正在获取模型列表…' : '';
+      note.classList.toggle('loading', !!list);
+      try {
+        const ids = await desktop.invoke('test_provider', values());
+        if (serial !== revision) return;
+        models = ids;
+        note.textContent = '';
+        test.textContent = '连接成功';
+        if (list?.isConnected) options(list);
+      } catch (e) {
+        if (serial !== revision) return;
+        test.textContent = '测试连接';
+        note.classList.remove('loading');
+        note.textContent = String(e);
+      } finally {
+        if (serial === revision) test.disabled = false;
+      }
+    }
+    const save = iconButton('check', '保存本机模型设置', async () => {
+      save.disabled = true;
+      box.inert = true;
+      revision++;
+      try {
+        await desktop.invoke('save_provider', values());
+        key.value = '';
+        const local = initialized.get('');
+        local.defaults.model = model;
+        delete local.catalog;
+        if (!selected) {
+          loadModels('', local);
+          controls();
+        }
+        if (box.isConnected && p.open) drawer();
+      } catch (e) {
+        resetTest();
+        note.classList.remove('loading');
+        note.textContent = String(e);
+      } finally {
+        save.disabled = false;
+        box.inert = false;
+      }
+    });
+    save.classList.add('device-tool', 'provider-save');
+    const heading = p.querySelector('.heading');
+    const back = heading.querySelector('.device-back');
+    heading.append(save);
+    const group = node('div', null, 'provider-group');
+    for (const [label, input] of [['Base URL', url], ['API Key', key]]) {
+      const row = node('div', label, 'provider-row');
+      row.append(input);
+      if (input === key) row.append(eye);
+      group.append(row);
+    }
+    const choose = button('默认模型', picker);
+    const name = node('span');
+    choose.append(name, icon('right'));
+    const hint = node('small', '仅用于本机对话，不影响已配对的设备。');
+    function form() {
+      name.textContent = modelName(model);
+      box.replaceChildren(group, choose, hint, test, note);
+      heading.querySelector('h2').textContent = '本机模型设置';
+      p.setAttribute('aria-label', '本机模型设置');
+      back.title = '返回设备列表';
+      back.setAttribute('aria-label', back.title);
+      back.onclick = drawer;
+      save.hidden = false;
+    }
+    function options(list) {
+      list.replaceChildren();
+      for (const id of new Set([...(models || []), model])) {
+        const item = button('', () => {
+          model = id;
+          form();
+        });
+        item.append(node('span', modelName(id)));
+        item.setAttribute('aria-pressed', id === model);
+        if (id === model) item.append(icon('check'));
+        list.append(item);
+      }
+    }
+    function picker() {
+      reveal(false);
+      heading.querySelector('h2').textContent = '默认模型';
+      p.setAttribute('aria-label', '默认模型');
+      save.hidden = true;
+      back.title = '返回本机模型设置';
+      back.setAttribute('aria-label', back.title);
+      back.onclick = form;
+      const list = node('div', null, 'provider-group provider-list');
+      options(list);
+      const custom = node('div', null, 'provider-group');
+      const row = node('div', null, 'provider-row');
+      const id = field('模型 ID', '', 'text');
+      id.placeholder = '手动填写模型 ID';
+      const use = button('使用', () => {
+        if (!id.value.trim()) return;
+        model = id.value.trim();
+        form();
+      });
+      id.onkeydown = e => {
+        if (e.key === 'Enter' && !e.isComposing) use.click();
+      };
+      row.append(id, use);
+      custom.append(row);
+      box.replaceChildren(list, custom, note);
+      if (!models && (key.value || (initial.has_key && address() === initial.base_url))) {
+        check(list);
+      }
+    }
+    form();
+  }
+
   async function forget(id) {
     if (selected === id) await switchTo('', 'remove');
     await rpc('device/remove', { device: id });
@@ -713,6 +888,9 @@ const devices = (() => {
   }
   async function setup() {
     Object.assign(paths, {
+      eye: 'M2 12Q12 -3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0',
+      eyeOff: 'M3 3L21 21M9 5Q16 3 22 12L19 16M5 7L2 12Q7 20 15 19',
+      gear: 'M9.6 3L10 1.8H14L14.7 4L17.2 5.5L19.5 5L21.5 8.6L20 10.2V13.8L21.5 15.5L19.5 19L17.1 18.6L14.6 20L14 22.2H10L9.4 20L6.9 18.6L4.5 19L2.5 15.5L4 13.8V10.2L2.5 8.6L4.5 5L6.8 5.5L9.4 4ZM15.6 12a3.6 3.6 0 1 1-7.2 0a3.6 3.6 0 1 1 7.2 0',
       grip: 'M4 7H20M4 12H20M4 17H20',
       laptop: 'M5 5H19V16H5ZM2 19H22',
       phone: 'M7 2H17Q19 2 19 4V20Q19 22 17 22H7Q5 22 5 20V4Q5 2 7 2ZM11 19H13',

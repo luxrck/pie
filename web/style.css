@@ -2247,6 +2247,104 @@ dialog.popover {
   color: var(--weak);
   cursor: grab;
 }
+.device-item .icon:has(.gear) {
+  color: var(--accent);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.device-item .gear {
+  width: 22px;
+  height: 22px;
+}
+.mobile #panel.devices:has(.provider) {
+  background: light-dark(#f5f5f7, #1c1c1e);
+}
+.mobile #panel.devices .heading button.provider-save {
+  background: #007aff padding-box;
+  color: white;
+}
+.provider-save svg {
+  stroke-width: 2.8;
+}
+#panel .provider {
+  --card: light-dark(#fff, #2c2c2e);
+  padding-block: 6px 10px;
+}
+.provider-group,
+#panel .provider > button {
+  background: var(--card);
+  border-radius: 19px;
+}
+#panel .provider button:not(.icon),
+.provider-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 54px;
+  gap: 10px;
+  font-size: 16px;
+  padding: 0 16px;
+  white-space: nowrap;
+}
+#panel .provider-group button:not(.icon) {
+  background: none;
+  justify-content: start;
+}
+.provider-row + .provider-row,
+.provider-list button + button {
+  border-top: 1px solid var(--divider);
+  border-radius: 0;
+}
+#panel .provider-row input {
+  padding: 0;
+  background: none;
+  border: none;
+  box-shadow: none;
+  text-align: right;
+  caret-color: var(--accent);
+}
+.provider-row .icon {
+  width: 40px;
+  height: 44px;
+  margin-right: -9px;
+  color: var(--sub);
+}
+#panel .provider > button:has(span) {
+  gap: 6px;
+}
+.provider button span {
+  flex: 1;
+  text-align: left;
+}
+.provider > button :is(span, svg) {
+  text-align: right;
+  color: var(--sub);
+}
+.provider-list {
+  overflow: auto;
+  max-height: min(40dvh, 240px);
+}
+.provider-list .check,
+.provider > button:not(:has(span)),
+.provider-row button:not(.icon) {
+  color: var(--accent);
+}
+#panel .provider-row button:not(.icon) {
+  width: auto;
+  padding: 0;
+}
+#panel .provider-row input[aria-label="模型 ID"] {
+  text-align: left;
+}
+.provider small {
+  margin: -4px 12px 0;
+}
+.provider [role="status"]:not(.loading) {
+  color: light-dark(#c83029, #ff746d);
+}
+.provider small:empty {
+  display: none;
+}
 .device-item .grip {
   width: 21px;
   height: 21px;
@@ -2407,21 +2505,24 @@ dialog.popover {
     height: 22px;
     stroke-width: 1.9;
   }
-  .mobile #completions,
-  .mobile #panel.menu,
-  .mobile #activity:not(:empty) {
-    background: var(--f7-glass-bg-color, var(--canvas));
-    box-shadow: var(--f7-glass-shadow, none);
-    border: 1px solid var(--divider);
-  }
-  .mobile #toolbar .icon,
-  .mobile #bottom,
-  .mobile #composer {
+  .mobile #toolbar .icon {
     background: light-dark(#ffffffcc, #303030e6);
     -webkit-backdrop-filter: blur(22px) saturate(140%);
     backdrop-filter: blur(22px) saturate(140%);
     border: 1px solid var(--divider);
     box-shadow: 0 2px 8px #00000006;
+  }
+  /* Opaque surfaces keep chat text and composer edges out of the model menu. */
+  .mobile #composer,
+  .mobile #bottom,
+  .mobile #panel.menu,
+  .mobile #completions,
+  .mobile #activity:not(:empty) {
+    background: light-dark(#fcfcfd, #303032);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border: 1px solid var(--divider);
+    box-shadow: 0 3px 14px #00000014, inset 0 1px light-dark(#fff, #ffffff0d);
   }
   .mobile #bottom {
     left: auto;
@@ -2685,6 +2786,9 @@ dialog.popover {
     .mobile #history,
     .mobile #toolbar .icon,
     .mobile #composer,
+    .mobile #panel.menu,
+    .mobile #completions,
+    .mobile #activity:not(:empty),
     .mobile #bottom,
     .mobile #panel.devices,
     .mobile #panel.session-search,

@@ -327,23 +327,28 @@ async function initialize() {
     }));
   initialized.set(host, init);
   defaults = init.defaults;
-  // One request per connection. Opening a menu or completing /model never starts a fetch.
-  modelLevels = new Map();
-  init.catalog ??= rpc('model/list').catch(() => {
-    delete init.catalog;
-    return null;
-  });
-  modelCatalog = init.catalog.then((catalog) => {
-    if (!catalog) return null;
-    if (devices.selected === host)
-      modelLevels = new Map(Object.entries(catalog.thinking_levels || {}));
-    return catalog.models;
-  });
+  loadModels(host, init);
   await commands.init();
   connecting = false;
   document.body.classList.add('online');
   await list();
   controls();
+}
+
+function loadModels(host, init) {
+  // One request per connection. Opening a menu or completing /model never starts a fetch.
+  modelLevels = new Map();
+  init.catalog ??= rpc('model/list').catch(() => {
+    if (init.catalog === request) delete init.catalog;
+    return null;
+  });
+  const request = init.catalog;
+  modelCatalog = request.then((catalog) => {
+    if (!catalog) return null;
+    if (devices.selected === host && init.catalog === request)
+      modelLevels = new Map(Object.entries(catalog.thinking_levels || {}));
+    return catalog.models;
+  });
 }
 
 // 活动行只换文案。耗时按「整步」走（`s.stepSince`，在 `step/started` 打点）：
