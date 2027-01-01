@@ -1157,6 +1157,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.click('#host');
   assert.equal(await phone.locator('.device-list .device-status.online').count(), 2);
   assert.equal(await phone.locator('#device .device-status.online').count(), 1);
+  assert.ok(await phone.isVisible('#host .device-status.online'));
   await phone.locator('.device-row').nth(1).click();
   await phone.waitForSelector('.session');
   assert.equal(await phone.locator('#cwd').isVisible(), true);
@@ -1279,6 +1280,11 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
       window.events.onmessage({ method: 'device/changed', params });
     }, connecting);
     const footer = phone.locator('#device .device-status');
+    const header = phone.locator('#host .device-status');
+    assert.equal(await header.locator('.spinner').isVisible(), connecting);
+    assert.equal(await header.evaluate(el => getComputedStyle(el, '::after').content !== 'none'), !connecting);
+    assert.equal(await phone.textContent('#host'), await phone.textContent('#device'));
+    assert.equal(await phone.getAttribute('#host', 'aria-label'), await phone.getAttribute('#device', 'aria-label'));
     assert.equal(await footer.locator('.spinner').count(), Number(connecting));
     assert.equal(await footer.evaluate(el => el.outerHTML),
       await deviceRows.first().locator('.device-status').evaluate(el => el.outerHTML));
@@ -1288,6 +1294,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     window.events.onmessage({ method: 'device/changed', params: await rpc('device/list') });
   });
   await phone.waitForFunction(() => !connecting && current && !!document.querySelector('#device .online'));
+  assert.ok(await phone.isVisible('#host .device-status.online'));
   await holdDevice(deviceRows.first());
   await phone.getByRole('button', { name: '删除设备' }).tap();
   await phone.waitForFunction(

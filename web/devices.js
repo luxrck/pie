@@ -38,16 +38,15 @@ const devices = (() => {
         !compact.matches &&
         !selected &&
         !document.body.classList.contains('fold');
-      const sidebar = mobile && b.id === 'device';
       const content = node('div');
       content.append(
-        sidebar ? badge(d) : icon(symbol(d)),
-        node('span', sidebar ? d.name : short(d)),
+        mobile ? badge(d) : icon(symbol(d)),
+        node('span', mobile ? d.name : short(d)),
         icon(b.id === 'host' ? 'down' : 'both'),
       );
       reconcile(b, content);
       b.title = '切换设备 · ' + d.name;
-      if (sidebar) b.setAttribute('aria-label', b.title + '，' + status(d));
+      if (mobile) b.setAttribute('aria-label', b.title + '，' + status(d));
     }
   }
   function route(msg) {
