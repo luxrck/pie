@@ -7,11 +7,98 @@ _sensitive = _re.compile(
     r"\b\d{4,8}\b|(?:\d[ -]?){13,}|[\w.-]+@[\w.-]+|[A-Za-z0-9_-]{28,}", _re.I)
 
 
+class _Progress:
+    """Bounded memory for one task. Only the planner can interpret pixels."""
+
+    LARGE = 512  # UTF-8 bytes in one cell
+
+    def __init__(self):
+        self.facts = _deque(maxlen=6)
+        self.large = _deque(maxlen=6)
+        self.reset()
+
+    def reset(self):
+        self.editor = self.point = None
+        self.submits = self.silent = 0
+
+    def nearby(self, editor, point):
+        if self.editor != editor:
+            return False
+        if not self.point or not point:
+            return self.point == point
+        return max(abs(a - b) for a, b in zip(self.point, point)) <= 12
+
+    def check(self, editor, point, size):
+        # A short probe can still establish focus. Don't send a large payload
+        # into the same silent target while the last two inputs are unresolved.
+        if size >= self.LARGE and self.silent >= 2 and self.nearby(editor, point):
+            raise ValueError("Large input withheld: two submissions had no visible effect here. "
+                             "Locate the editor again and verify focus before typing.")
+
+    def update(self, dive, frame):
+        # The fact describes the observation BEFORE this cell, even when its code failed.
+        evidence = dive.evidence
+        new_fact = evidence and evidence not in self.facts
+        if new_fact:
+            self.facts.append(evidence)
+        navigated = any(k[0] in ("open", "drag", "scroll") or
+                        (k[0] == "key" and k[2] in ("tab", "shift+tab", "escape"))
+                        for k in dive.batch)
+        if dive.correcting or navigated or (self.editor and self.editor[0] != frame["window_id"]):
+            self.reset()
+        elif new_fact or dive.advanced:
+            # A newly recorded fact may concern a different part of the task.
+            # It must not clear the silent-target guard.
+            self.submits = 0
+
+        views = dive.recent_views
+        unchanged = len(views) > 1 and views[-1] is views[-2]
+        if dive.input_bytes >= self.LARGE:
+            self.large.append(dict(step=dive.step, bytes=dive.input_bytes, visible_change=not unchanged))
+        # Count input cycles at the same focus even when the text, preceding
+        # click or trailing keys vary. Only a silent, nearby target can block.
+        typed = next((k for k in reversed(dive.batch) if k[0] == "type"), None)
+        if typed and not navigated:
+            editor = typed[1:3]
+            if self.editor != editor:
+                self.reset()
+            if not self.nearby(editor, dive.input_point):
+                if self.silent >= 2:
+                    self.submits = 0
+                self.silent = 0
+            self.editor, self.point = editor, dive.input_point
+            self.submits += 1
+            self.silent = self.silent + 1 if unchanged else 0
+            if dive.input_bytes >= self.LARGE and not unchanged:
+                self.submits = 0
+        elif not unchanged and self.silent:
+            self.reset()
+
+        progress = dict(observed=list(self.facts), large_inputs_posted=list(self.large))
+        if self.silent >= 2:
+            progress["unconfirmed"] = dict(submissions=self.silent, near=self.point)
+            hint = ("Repeated input pattern: submissions here had no visible effect. Do not resend. "
+                    "Locate the correct editor, verify focus, or report the blocker.")
+        elif self.submits >= 3:
+            hint = (f"Repeated input pattern: {self.submits} submissions without recorded progress. "
+                    "Use existing results. Record new evidence, change approach or report the blocker.")
+        else:
+            hint = ""
+        if typed and hint:
+            frame["feedback"] = (frame.get("feedback", "") + " " + hint).strip()
+        frame["progress"] = progress
+
+
 class _Dive(_Runtime):
     def __init__(self, computer):
         super().__init__(computer)
         self.commands = _deque(maxlen=12)
         self.tasks = []
+        self.progress = _Progress()
+        self.step = self.input_bytes = 0
+        self.input_point = None
+        self.evidence = ""
+        self.advanced = False
         self.typed = None
         self.attempts = _deque(maxlen=8)
         self.batch = []
@@ -20,6 +107,10 @@ class _Dive(_Runtime):
         self.finished = False
         self.failed = False
         self.blocked = False
+
+    async def observe_cell(self, step, evidence, failed):
+        self.step, self.evidence, self.failed = step, evidence, failed
+        return await super().observe_cell()
 
     async def present(self):
         frame = await super().present()
@@ -33,6 +124,10 @@ class _Dive(_Runtime):
             self.review(frame)
         elif len(self.recent_views) > 1 and self.recent_views[-1] is not self.recent_views[-2]:
             self.avoid = None
+        self.progress.update(self, frame)
+        self.evidence = ""
+        self.input_bytes = 0
+        self.advanced = False
         self.batch.clear()
         self.failed = False
         if self.blocked:
@@ -43,6 +138,10 @@ class _Dive(_Runtime):
         if self.finished:
             frame["finished"] = True
         return frame
+
+    def point(self):
+        if self.position:
+            return self.grid_position if self.grid else self.position[:2]
 
     def review(self, frame):
         # Compare actual operations, ignoring moves, waits and Python syntax.
@@ -65,13 +164,6 @@ class _Dive(_Runtime):
             hint = "Repeated actions without visible progress."
         elif repeated:
             hint = "Same actions again. Verify actual progress before repeating."
-        elif len(history) >= 2 and any(k[0] == "type" for k in batch):
-            # Different input can mean real progress (e.g. filling a form).
-            # Flag repeated probes without forbidding the next distinct value.
-            def pattern(actions):
-                return [k[:-1] if k[0] == "type" else k for k in actions]
-            hint = ("Repeated input pattern. Use the results you have; avoid redundant checks."
-                    if pattern(batch) == pattern(history[-1][0]) == pattern(history[-2][0]) else "")
         else:
             hint = ""
         history.append((batch, view))
@@ -91,52 +183,51 @@ class _Dive(_Runtime):
         if name == "type":
             text = action["text"]
             if self.previous.protected or _sensitive.search(text):
-                return "cu.type([redacted])"
+                return "cu.type('[redacted]')"
             preview = text if len(text) <= 160 else text[:100] + "…" + text[-55:]
             return f"cu.type({preview!r})"
         if name == "key":
-            return f"cu.key({action['key']})"
+            return f"cu.key({action['key']!r})"
         if name == "scroll":
-            return f"cu.wheel(dx={action['dx']}, dy={action['dy']})"
+            dx, dy = action["dx"], action["dy"]
+            direction = ("right" if dx > 0 else "left") if dx else ("up" if dy > 0 else "down")
+            return f"cu.wheel({direction!r}, {abs(dx or dy)})"
         if name == "move":
             return f"cu.move({action['x']}, {action['y']})"
         if name == "drag":
-            return f"cu.drag({action['x2']}, {action['y2']})"
-        if not self.presented:
-            return "cu.click"
-        point = None
-        if "node" in action:
-            point = (action["x"], action["y"])
-        elif self.moved:
-            point = self.moved[:2]
+            modifiers = f", modifiers={action['modifiers']!r}" if action.get("modifiers") else ""
+            return f"cu.drag({action['x2']}, {action['y2']}{modifiers})"
         method = {("left", 2): "double_click", ("right", 1): "right_click",
                   ("middle", 1): "middle_click"}.get((action.get("button", "left"), action.get("count", 1)), "click")
-        label = ""
-        if point:
-            hits = _controls_at(self.presented.rows, *point)
+        arg = label = ""
+        if self.presented and "node" in action:
+            for i, row in enumerate(self.presented.rows):
+                if row["id"] == action["node"]:
+                    arg = f"element={i}"
+                    label = f"  # {row['role']} {row['label']!r}"[:110]
+                    break
+        elif self.presented and self.moved:
+            hits = _controls_at(self.presented.rows, *self.moved[:2])
             if hits:
                 row = min(hits, key=lambda r: r["rect"][2] * r["rect"][3])
-                label = f" on {row['role']} {row['label']}"[:110]
-            if self.grid:
-                image = self.presented.image
-                point = tuple(round(v * 1000 / image[d]) for v, d in zip(point, ("width", "height")))
-        return f"cu.{method}{point or '()'}{label}"
+                label = f"  # {row['role']} {row['label']!r}"[:110]
+        return f"cu.{method}({arg}){label}"
 
-    def guard(self, command, key):
+    def guard(self, key):
         self.check()
         if key and not self.batch and key == self.avoid:
             self.blocked = True
             raise ValueError("Repeated action sequence blocked. Inspect the current result or change approach.")
-        if command.startswith(("cu.key(", "cu.type(", "cu.wheel(")):
+        if not key or key[0] in ("key", "type", "scroll"):
             return
         if len(self.attempts) == 8 and _now() - self.attempts[0][0] >= 1:
-            if all(c == command and view == self.recent_views[-1] for _, c, view in self.attempts):
+            if all(c == key and view == self.recent_views[-1] for _, c, view in self.attempts):
                 raise ValueError("Repeated command without progress. Change approach or report the blocker.")
 
     def posted(self, command, key):
         self.commands.append(command)
         self.batch.append(key)
-        self.attempts.append((_now(), command, self.recent_views[-1]))
+        self.attempts.append((_now(), key, self.recent_views[-1]))
 
 
 _dive = _Dive(cu)
@@ -156,9 +247,9 @@ class _Actions(_Controls):
     """Bind shared CU actions to the runtime's implicit target."""
 
     async def open(self, name):
-        command = f"cu.open({str(name)[:80]})"
+        command = f"cu.open({str(name)[:80]!r})"
         key = ("open", command)
-        _dive.guard(command, key)
+        _dive.guard(key)
         start = _now()
         try:
             app = await _dive.run(_dive.open(name))
@@ -171,7 +262,9 @@ class _Actions(_Controls):
     def _frame(self, w):
         return _dive.presented
 
-    async def click(self, *, element=None):
+    async def click(self, *args, element=None):
+        if args:
+            raise TypeError("Use await cu.move(x, y); await cu.click() or await cu.click(element=2).")
         return await super().click(_dive.window, element=element)
 
     async def double_click(self):
@@ -213,6 +306,8 @@ class _Actions(_Controls):
                 raise ValueError("Observe the target window before typing.")
             frame = _dive.previous
             target = frame.focus_key or frame.focus
+            size = len(action["text"].encode("utf-8"))
+            _dive.progress.check((w.id, target), _dive.point(), _dive.input_bytes + size)
             typed = (w.id, target, hash(action["text"]))
             if _dive.typed == typed:
                 raise ValueError("Duplicate text at the same focus. Verify the field before continuing.")
@@ -220,11 +315,16 @@ class _Actions(_Controls):
         key = (action["action"], w.id if w else None, command)
         if action["action"] == "type":
             key = ("type", *typed)
+        elif action["action"] == "key":
+            key = ("key", w.id if w else None, action["key"])
+        elif action["action"] == "click":
+            point = (action["x"], action["y"]) if "node" in action else (_dive.moved or ())[:2]
+            key = ("click", key[1], action.get("button", "left"), action.get("count", 1), point)
         elif action["action"] in ("drag", "scroll"):
             key += ((_dive.moved or _dive.position or ())[:2], tuple(action.get("modifiers", ())))
         elif action["action"] == "move":
             key = None
-        _dive.guard(command, key)
+        _dive.guard(key)
         start = _now()
         try:
             method, via = await _dive.run(_dive.act(w, action))
@@ -232,7 +332,10 @@ class _Actions(_Controls):
             name = "wheel" if action["action"] == "scroll" else action["action"]
             _dive.timings.append(f"{name}={round((_now() - start) * 1000)}ms")
         if method == "type":
+            _dive.input_bytes += size
+            _dive.input_point = _dive.point()
             _dive.typed = (_dive.window.id, _dive.previous.focus_key or _dive.previous.focus, hash(action["text"]))
+            key = ("type", *_dive.typed)
         elif method == "key":
             _dive.typed = None
         if method == "move":
@@ -264,7 +367,9 @@ class _Actions(_Controls):
             return
         if type(task) is not int or not 1 <= task <= len(_dive.tasks):
             raise ValueError("Unknown subgoal ID")
-        _dive.tasks[task - 1]["done"] = True
+        if not _dive.tasks[task - 1]["done"]:
+            _dive.advanced = True
+            _dive.tasks[task - 1]["done"] = True
 
     def note(self, text):
         if not isinstance(text, str) or not text.strip():

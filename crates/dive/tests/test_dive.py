@@ -39,7 +39,7 @@ class Model(BaseHTTPRequestHandler):
                 (self.server.home / "changed").touch()
             msg = dict(role="assistant", reasoning_content="fixture thought", content="old assistant text", tool_calls=[
                 dict(id=str(i), type="function", function=dict(name="cu", arguments=json.dumps(
-                    dict(code=self.server.cells[step - 1])))) for i in range(2)
+                    dict(code=self.server.cells[step - 1], progress=self.server.progress.get(step, ""))))) for i in range(2)
             ])
             reason = "tool_calls"
         else:
@@ -54,12 +54,13 @@ class Model(BaseHTTPRequestHandler):
 
 
 class Terminal(unittest.TestCase):
-    def invoke(self, *args, stale=False, closed=False, correction=None, mid_cell=False, panel=None, fault="", task="TestApp task", code="await cu.move(120, 90); await cu.click()"):
+    def invoke(self, *args, progress=None, stale=False, closed=False, correction=None, mid_cell=False, panel=None, fault="", task="TestApp task", code="await cu.move(120, 90); await cu.click()"):
         if not fault.startswith("desktop") and "--window" not in args:
             args = ("--window", "42", *args)
         with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Model) as server:
             home = server.home = Path(tmp)
             server.requests, server.stale = [], stale
+            server.progress = progress or {}
             server.cells = [code] if isinstance(code, str) else code
             (home / "Applications" / "Blender.app").mkdir(parents=True)
             if closed:
@@ -212,7 +213,7 @@ await cu.key("ctrl+a")
             text = r["messages"][-1]["content"][1]["text"]
             self.assertNotIn("never_sent", text)
             frame = json.loads(text.split("Current observation: ")[1])
-            self.assertEqual(frame["commands"], ["cu.key(a)"])
+            self.assertEqual(frame["commands"], ["cu.key('a')"])
             self.assertEqual(frame["tasks"], [dict(id=1, goal="edit", done=r is self.requests[-1])])
 
     def test_refused_limit(self):
@@ -241,7 +242,7 @@ await cu.key("ctrl+a")
         p = self.invoke(code='await cu.type("api_key=private-value")')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn("private-value", str(self.requests[1]))
-        self.assertIn("cu.type([redacted])", str(self.requests[1]))
+        self.assertIn("cu.type('[redacted]')", self.requests[1]["messages"][-1]["content"][1]["text"])
 
     def test_repeat_sequence_uses_actions_and_allows_recovery(self):
         keys = 'await cu.key("shift+f5"); await cu.key("home"); await cu.key("z"); await cu.key("m")'
@@ -265,6 +266,57 @@ await cu.key("ctrl+a")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions.count("key enter"), 4)
         self.assertIn("Repeated input pattern", str(self.requests[3]))
+
+    def test_command_examples_follow_the_python_api(self):
+        p = self.invoke("-m", "deepseek-flash", code=[
+            "await cu.move(300,720); await cu.click()",
+            "await cu.move(300,720); await cu.click(300,719)",
+            "await cu.move(320,750); await cu.wheel('down', 4); await cu.key('enter')",
+        ])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Use await cu.move(x, y); await cu.click()", p.stderr)
+        text = self.requests[-1]["messages"][-1]["content"][1]["text"]
+        commands = json.loads(text.split("Current observation: ")[1])["commands"]
+        self.assertEqual([c.split("  #")[0] for c in commands],
+                         ["cu.move(300, 720)", "cu.click()", "cu.move(300, 720)",
+                          "cu.move(320, 750)", "cu.wheel('down', 4)", "cu.key('enter')"])
+        self.assertNotIn("cu.click(300,", text)
+
+    def test_observed_progress_outlives_recent_steps(self):
+        fact = 'Mesh "Ice" has 18818 vertices'
+        p = self.invoke(progress={2: fact, 3: fact},
+                        code=['await cu.type("x" * 600)'] + [f'await cu.key("{k}")' for k in 'abcdefgh'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        req = self.requests[-1]
+        self.assertIn("progress", req["tools"][0]["function"]["parameters"]["required"])
+        text = req["messages"][-1]["content"][1]["text"]
+        self.assertNotIn("Step 1 Posted", text)
+        progress = json.loads(text.split("Current observation: ")[1])["progress"]
+        self.assertEqual(progress["observed"], [fact])
+        self.assertEqual(progress["large_inputs_posted"][0]["step"], 1)
+        self.assertEqual(progress["large_inputs_posted"][0]["bytes"], 600)
+        self.assertNotIn(fact, str(self.requests[1]))
+
+    def test_new_evidence_and_navigation_reset_query_warnings(self):
+        p = self.invoke(progress={2: "First field verified", 3: "Second field verified"}, code=[
+            'await cu.type("alpha"); await cu.key("enter")',
+            'await cu.type("beta"); await cu.key("tab")',
+            'await cu.type("gamma"); await cu.key("enter")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("Repeated input pattern", str(self.requests[-1]))
+        self.assertIn("Second field verified", str(self.requests[-1]))
+
+    def test_silent_submissions_guard_only_large_input_at_same_target(self):
+        p = self.invoke(fault="silent", code=[
+            f'await cu.move({x},90); await cu.click(); await cu.type("query {x}"); await cu.key("enter")'
+            for x in (120, 121)
+        ] + ['await cu.move(122,90); await cu.click(); await cu.type("x" * 3000)',
+             'await cu.move(210,90); await cu.click(); await cu.type("y" * 600)'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('"unconfirmed":', str(self.requests[2]["messages"][-1]))
+        self.assertIn("Large input withheld", p.stderr)
+        self.assertNotIn("x" * 50, self.actions)
+        self.assertIn("y" * 600, self.actions)
 
     def test_repeated_text_requires_navigation(self):
         p = self.invoke(code=['await cu.type("same")'] * 2 + ['await cu.key("enter"); await cu.type("same")'])

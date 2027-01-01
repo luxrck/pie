@@ -361,16 +361,23 @@ fn registry(
     timings: bool,
     foreground: bool,
 ) -> Registry {
+    let code = if foreground {
+        "Foreground input. In-app keyboard shortcuts are supported."
+    } else if cfg!(windows) {
+        "Windows background: cu.key accepts one unmodified key. Never attempt keyboard shortcuts."
+    } else {
+        "Python code using the available cu methods."
+    };
     let schema = json!({
         "type": "object",
-        "properties": {"code": {"type": "string", "description": if foreground {
-            "Foreground input. In-app keyboard shortcuts are supported."
-        } else if cfg!(windows) {
-            "Windows background: cu.key accepts one unmodified key. Never attempt keyboard shortcuts."
-        } else {
-            "Python code using the available cu methods."
-        }}},
-        "required": ["code"],
+        "properties": {
+            "progress": {
+                "type": "string", "maxLength": 240,
+                "description": "One NEW task result verified in the current observation, before this code runs. Empty string if none. No intentions, secrets or action narration."
+            },
+            "code": {"type": "string", "description": code}
+        },
+        "required": ["progress", "code"],
         "additionalProperties": false
     });
     Registry::empty(Default::default()).dynamic(
@@ -391,12 +398,14 @@ fn registry(
                 let observe = Instant::now();
                 let (output, mut frame) = match reply {
                     Ok(reply) => {
-                        let next = if reply["error"].is_string() {
-                            "_dive.failed = True\n_snapshot = await _dive.run(_dive.observe_cell())"
-                        } else {
-                            "_snapshot = await _dive.run(_dive.observe_cell())"
-                        };
-                        let frame = control(&host, next, cancel).await
+                        let step = state.lock().unwrap().step;
+                        let progress = args["progress"].as_str().unwrap_or("").trim();
+                        let next = format!(
+                            "_snapshot = await _dive.run(_dive.observe_cell({step}, {}, {}))",
+                            json!(progress.chars().take(240).collect::<String>()),
+                            if reply["error"].is_string() { "True" } else { "False" }
+                        );
+                        let frame = control(&host, &next, cancel).await
                             .and_then(|v| if v.is_object() { Ok(v) } else { Err("无效的观察结果".into()) })
                             .map_err(|e| format!("窗口观察失败，已停止操作。{e}"));
                         (cell_output(&reply), frame)

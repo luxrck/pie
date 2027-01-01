@@ -128,7 +128,7 @@ def _fixture_tree(window, depth):
             raise RuntimeError("window was closed")
         if monotonic() - clicked >= .2:
             label = "after"
-    if fault in ("outside", "inside", "idle_change"):
+    if fault in ("outside", "inside", "idle_change", "silent"):
         label = "before"
     node = dict(role="AXButton", id="opaque-" + label, name=label, bounds=bounds)
     nodes = [node]
