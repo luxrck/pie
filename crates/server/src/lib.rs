@@ -1,9 +1,12 @@
 //! Transport-independent JSON-RPC service. A host owns sessions. Clients own subscriptions.
 mod attachments;
+#[cfg(target_vendor = "apple")]
+mod bonjour;
 mod devices;
 mod dispatch;
 mod events;
 mod manager;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod ssh;
 #[cfg(feature = "web")]
 mod web;

@@ -161,10 +161,35 @@ test('iOS gives the toolbar back to HTML for sheets, drawer and accessibility', 
   };
   await native(true);
   assert.deepEqual(await page.evaluate(() => window.toolbarState.layout), [14, 9, 44]);
-  await page.evaluate(() => document.getElementById('sidebar').click());
+  // During keyboard presentation, WebKit can report a panned viewport before
+  // the document scroll resets. Native coordinates must not follow that pan.
+  const before = await page.locator('#composer').boundingBox();
+  await page.evaluate(() => {
+    const b = $('sidebar');
+    b.getBoundingClientRect = () => new DOMRect(14, -395, 44, 44);
+    Object.defineProperty(visualViewport, 'height', { value: 406, configurable: true });
+    visualViewport.dispatchEvent(new Event('resize'));
+  });
+  await page.waitForFunction(() => document.body.offsetHeight === 406);
+  assert.deepEqual(await page.evaluate(() => window.toolbarState.layout), [14, 9, 44]);
+  assert.ok((await page.locator('#composer').boundingBox()).y < before.y - 300);
+  await page.evaluate(() => {
+    delete $('sidebar').getBoundingClientRect;
+    delete visualViewport.height;
+    visualViewport.dispatchEvent(new Event('resize'));
+  });
+  await page.waitForFunction(() => document.body.offsetHeight === 810);
+  await page.evaluate(() => $('sidebar').click());
   await native(false);
-  await page.click('#sidebar');
+  await page.waitForFunction(() => {
+    const drawer = $('history').getBoundingClientRect();
+    const main = document.querySelector('main').getBoundingClientRect();
+    return Math.abs(drawer.x) < 1 && Math.abs(drawer.right - main.x) < 1 && Math.abs(main.width - innerWidth) < 0.01;
+  });
+  assert.ok((await page.locator('#composer').boundingBox()).x > 300);
+  await page.mouse.click(365, 420);
   await native(true);
+  await page.waitForFunction(() => document.querySelector('main').getBoundingClientRect().left === 0);
   await page.evaluate(() => panel('测试'));
   await native(false);
   await page.keyboard.press('Escape');
@@ -940,16 +965,23 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await mac.waitForSelector('.session');
   await mac.fill('#input', 'Mac draft');
   await phone.click('#host');
-  await phone.getByText('添加设备', { exact: true }).click();
+  assert.equal(await phone.locator('.device-tabs, .device-code').count(), 0);
+  assert.doesNotMatch(await phone.locator('#panel').innerText(), /SSH|端口|主机名/);
   await phone.getByText('输入配对码', { exact: true }).click();
   assert.equal(await phone.locator('#panel input').count(), 1);
-  await phone.getByLabel('配对码', { exact: true }).fill('123 456 789 012');
-  assert.equal(await phone.getByLabel('配对码', { exact: true }).inputValue(), '123456789012');
+  assert.equal(await phone.locator('.pin span').count(), 6);
+  const pin = phone.getByLabel('配对码', { exact: true });
+  await pin.fill('01 23');
+  assert.ok(await phone.getByRole('button', { name: '配对', exact: true }).isDisabled());
+  await pin.fill('012 345');
+  assert.ok(await phone.getByRole('button', { name: '配对', exact: true }).isEnabled());
+  assert.deepEqual(await phone.locator('.pin span').allTextContents(), [...'012345']);
+  assert.equal(await phone.getByLabel('配对码', { exact: true }).inputValue(), '012345');
   await phone.keyboard.press('Escape');
   await mac.click('#device');
   await mac.getByText('添加设备…').click();
   const code = (await mac.locator('.device-code strong').innerText()).replaceAll(' ', '');
-  assert.match(code, /^[0-9]{12}$/);
+  assert.match(code, /^[0-9]{6}$/);
   assert.doesNotMatch(await mac.locator('.device-code').innerText(), /:\d+/);
   const decoded = await mac.evaluate(async () => {
     const canvas = document.createElement('canvas');
@@ -961,10 +993,20 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     for (let i = 0; i < data.length; i += 4) pixels += String.fromCharCode(data[i]);
     return rpc('device/scan', { pixels: btoa(pixels) });
   });
-  assert.equal(decoded.split('/')[4], code);
+  assert.equal(decoded.split('/')[4].slice(-6), code);
   assert.match(decoded.split('/')[5], /^[\w-]{43}$/);
   await phone.click('#host');
-  await phone.getByText('添加设备', { exact: true }).click();
+  // Keep the permission prompt pending to check the full-screen camera layout.
+  await phone.evaluate(() => {
+    navigator.mediaDevices.getUserMedia = () => new Promise(() => {});
+  });
+  await phone.getByText('扫码配对', { exact: true }).click();
+  const camera = await phone.locator('#panel video').boundingBox();
+  assert.deepEqual(camera, { x: 0, y: 0, ...phone.viewportSize() });
+  await phone.getByText('输入配对码', { exact: true }).click();
+  assert.equal(await phone.locator('.scanner').count(), 0);
+  await phone.keyboard.press('Escape');
+  await phone.click('#host');
   // Feed the real QR through the scanner with a virtual camera.
   await phone.evaluate((url) => {
     navigator.mediaDevices.getUserMedia = async () => {
@@ -975,6 +1017,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
       canvas.width = canvas.height = 400;
       const ctx = canvas.getContext('2d');
       const stream = canvas.captureStream();
+      window.testCamera = stream;
       const frame = () => {
         ctx.drawImage(img, 0, 0, 400, 400);
         if (stream.active) requestAnimationFrame(frame);
@@ -986,6 +1029,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.getByText('扫码配对', { exact: true }).click();
   assert.equal(await phone.getByLabel('设备地址').count(), 0);
   await mac.getByRole('button', { name: '允许配对' }).waitFor();
+  assert.equal(await phone.evaluate(() => window.testCamera.active), false);
   assert.equal(await mac.locator('.device-code strong').innerText(), await phone.locator('.device-code strong').innerText());
   await mac.getByRole('button', { name: '允许配对' }).click();
   await phone.getByText('完成', { exact: true }).click();
@@ -1030,10 +1074,14 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     () => !connecting && !devices.selected && !document.querySelector('.device-row'),
   );
   assert.equal(await phone.inputValue('#input'), 'phone draft');
-  await phone.getByText('添加设备', { exact: true }).click();
-  await phone.getByRole('button', { name: 'SSH', exact: true }).click();
-  await phone.selectOption('select', 'password');
-  assert.ok(await phone.getByLabel('密码', { exact: true }).isVisible());
-  assert.ok(await phone.locator('.device-content input[type=file]').isHidden());
+  await phone.getByText('显示本机配对码').click();
+  await phone.waitForSelector('.pair-code');
+  assert.equal(await phone.locator('.device-tabs').count(), 0);
+  await mac.click('#device');
+  await mac.getByText('添加设备…').click();
+  await mac.getByRole('button', { name: 'SSH', exact: true }).click();
+  await mac.selectOption('select', 'password');
+  assert.ok(await mac.getByLabel('密码', { exact: true }).isVisible());
+  assert.ok(await mac.locator('.device-content input[type=file]').isHidden());
   assert.deepEqual(errors, []);
 });

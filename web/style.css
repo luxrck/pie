@@ -1267,13 +1267,17 @@ body.resizing {
 }
 
 @media (max-width: 740px) {
+  body {
+    --drawer-width: min(79vw, 348px);
+    --drawer-motion: 210ms ease;
+  }
   aside {
     position: fixed;
     inset: 0 auto 0 0;
     z-index: 2;
-    width: min(79vw, 348px);
+    width: var(--drawer-width);
     padding-bottom: calc(10px + env(safe-area-inset-bottom));
-    transition: transform 210ms ease, box-shadow 210ms ease;
+    transition: transform var(--drawer-motion), box-shadow var(--drawer-motion);
   }
   aside[inert] {
     margin-left: 0;
@@ -1285,6 +1289,12 @@ body.resizing {
   aside:not([inert]) {
     box-shadow: 4px 0 36px #0002;
   }
+  main {
+    transition: transform var(--drawer-motion);
+  }
+  aside:not([inert]) ~ main {
+    transform: translateX(var(--drawer-width));
+  }
   #shade {
     display: block;
     position: fixed;
@@ -1293,7 +1303,7 @@ body.resizing {
     background: #0002;
     opacity: 0;
     pointer-events: none;
-    transition: opacity 210ms ease;
+    transition: opacity var(--drawer-motion);
   }
   aside:not([inert]) + #shade {
     opacity: 1;
@@ -1815,6 +1825,17 @@ main header:has(#host:not([hidden])) {
   gap: 5px;
   padding: 6px;
 }
+.pair-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 4px 0 10px;
+}
+.devices .pair-actions .device-link {
+  justify-content: center;
+  padding-inline: 4px;
+  background: var(--chip);
+}
 .devices .device-code {
   display: grid;
   justify-items: center;
@@ -1897,7 +1918,7 @@ main header:has(#host:not([hidden])) {
     padding-top: env(safe-area-inset-top);
     width: 100%;
     pointer-events: none;
-    transition: width 210ms ease;
+    transition: width var(--drawer-motion);
   }
   body:not(.windows) #toolbar .icon {
     width: 36px;
@@ -1936,7 +1957,7 @@ main header:has(#host:not([hidden])) {
     pointer-events: none;
   }
   body:not(.windows) #toolbar:has(+ aside:not([inert])) {
-    width: min(79vw, 348px);
+    width: var(--drawer-width);
   }
   #sessions,
   aside,
@@ -2012,6 +2033,9 @@ main header:has(#host:not([hidden])) {
     --canvas: light-dark(#fff, #101012);
     --chip: light-dark(#79798912, #eeeeff14);
     height: var(--viewport-height, 100dvh);
+    position: fixed;
+    inset: 0;
+    overflow: clip;
     -webkit-text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
     font-family: -apple-system, system-ui, sans-serif;
@@ -2236,7 +2260,7 @@ main header:has(#host:not([hidden])) {
     max-height: calc(var(--viewport-height, 100dvh) - env(safe-area-inset-top) - 18px);
     width: 100%;
     max-width: none;
-    margin: auto 0 0;
+    margin: auto 0 max(0px, 100dvh - var(--viewport-height, 100dvh));
   }
   .ios #panel.devices .heading {
     justify-content: center;
@@ -2269,9 +2293,6 @@ main header:has(#host:not([hidden])) {
   .ios #panel.devices .device-row small {
     font-size: 14px;
   }
-  .ios #panel.devices .device-row .ssh-tag {
-    font-size: 11px;
-  }
   .ios #panel.devices .device-content form button {
     border-radius: 24px;
     min-height: 46px;
@@ -2284,14 +2305,6 @@ main header:has(#host:not([hidden])) {
   .ios #question input {
     font-size: 16px;
     min-height: 42px;
-  }
-  .ios #panel.devices .device-tabs {
-    border-radius: 22px;
-  }
-  .ios #panel.devices .device-tabs button {
-    font-size: 15px;
-    min-height: 34px;
-    border-radius: 20px;
   }
   .ios #panel.devices .device-content p {
     font-size: 14px;
@@ -2318,4 +2331,95 @@ main header:has(#host:not([hidden])) {
       background: var(--canvas);
     }
   }
+}
+
+/* One native field preserves the numeric keyboard, paste and autofill. */
+.devices .pin {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 10px;
+  position: relative;
+  width: min(100%, 320px);
+  margin: 4px auto 18px;
+}
+.devices .pin span {
+  height: 46px;
+  text-align: center;
+  font: 500 28px/44px -apple-system, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  border-bottom: 2px solid var(--border);
+}
+.devices .pin + button:disabled {
+  opacity: 0.45;
+}
+.devices .pin:focus-within span.active {
+  border-color: var(--accent);
+}
+#panel.devices .pin input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  padding: 0;
+  cursor: text;
+}
+body #panel.devices.scanner {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: #101012;
+  color: white;
+  overflow: hidden;
+}
+#panel.devices.scanner::before {
+  display: none;
+}
+body #panel.scanner video {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  border-radius: 0;
+}
+body #panel.devices.scanner .heading {
+  position: absolute;
+  z-index: 1;
+  inset: calc(env(safe-area-inset-top) + 10px) 18px auto;
+  justify-content: center;
+  text-shadow: 0 1px 5px #000a;
+}
+body #panel.devices.scanner .heading button {
+  position: absolute;
+  right: 0;
+  color: white;
+  background: #0006;
+}
+.scanner .device-content::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: min(72vw, 55dvh, 380px);
+  aspect-ratio: 1;
+  border: 2px solid #fffd;
+  border-radius: 28px;
+  box-shadow: 0 0 0 100vmax #0005;
+  pointer-events: none;
+}
+body #panel.devices.scanner .device-link {
+  position: absolute;
+  inset: auto 0 calc(env(safe-area-inset-bottom) + 24px);
+  z-index: 1;
+  width: max-content;
+  margin: auto;
+  padding: 0 20px;
+  border-radius: 28px;
+  color: white;
+  background: #0008;
 }

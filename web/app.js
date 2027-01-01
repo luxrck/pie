@@ -115,17 +115,21 @@ if (devices.ios) {
   const viewport = window.visualViewport;
   let fitting = false;
   const fit = () => {
-    if (fitting || !viewport) return;
+    if (!viewport || viewport.scale !== 1) return;
+    // WKWebView may pan the whole page while revealing the keyboard.
+    // Undo the pan before the next paint, not after resizing the composer.
+    if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
+    if (fitting) return;
     fitting = true;
     requestAnimationFrame(() => {
       fitting = false;
       if (viewport.scale !== 1) return;
-      // WKWebView can pan the document as well as shrinking the visual viewport.
-      // Only the feed and other inner panels scroll. Keep the document at its origin.
       const body = document.body;
+      const scroll = $('scroll');
+      const follow = !scroll.hidden && nearBottom(scroll);
       body.style.setProperty('--viewport-height', viewport.height + 'px');
       body.classList.toggle('keyboard', document.documentElement.clientHeight - viewport.height > 100);
-      if (window.scrollY) window.scrollTo(0, 0);
+      if (follow) scroll.scrollTop = scroll.scrollHeight;
     });
   };
   viewport?.addEventListener('resize', fit);
@@ -2517,9 +2521,11 @@ if (desktop && devices.ios) {
       !document.querySelector('dialog[open]') &&
       window.visualViewport?.scale === 1 &&
       bar.offsetWidth === document.documentElement.clientWidth;
-    const rect = $('sidebar').getBoundingClientRect();
+    // The native buttons are siblings of WKWebView. Use toolbar-local offsets,
+    // never viewport coordinates that include the keyboard's transient pan.
+    const button = $('sidebar');
     const params = {
-      layout: show ? [rect.left, rect.top, rect.width] : null,
+      layout: show ? [button.offsetLeft, button.offsetTop, button.offsetWidth] : null,
       dark: document.documentElement.classList.contains('dark'),
       enabled: !$('new').disabled,
     };

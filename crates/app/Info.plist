@@ -10,6 +10,8 @@
   <string>Pie 使用 Mac 本机语音识别生成可编辑的文字，不会自动发送。</string>
   <key>NSCameraUsageDescription</key>
   <string>Pie 使用相机扫描另一台设备上的配对码。</string>
+  <key>NSBonjourServices</key>
+  <array><string>_pie-pair._tcp</string></array>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Pie 在局域网中发现并连接你配对的设备。</string>
 </dict>

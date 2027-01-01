@@ -21,11 +21,21 @@ use tokio::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 const DISCOVERY: u16 = 39471;
-const OFFER: &str = "pie/2 discover ";
+const OFFER: &[u8] = b"pie/3 discover";
 const RELAY: &str = "transit.magic-wormhole.io:4001";
 const PROBE: u8 = 3;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const MAX: usize = 48 * 1024 * 1024;
+
+// Keep saved host metadata across upgrades, even on Pie-only mobile builds.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SshHost {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub fingerprint: String,
+    pub identity: String,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Peer {
@@ -38,7 +48,7 @@ struct Peer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relay: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ssh: Option<crate::ssh::Host>,
+    ssh: Option<SshHost>,
 }
 #[derive(Serialize, Deserialize)]
 struct Book {
@@ -277,14 +287,17 @@ impl Devices {
     }
     fn list(&self) -> Value {
         let s = self.state.lock_ok();
-        let peers: Vec<_> = s.book.peers.iter().map(|(id,p)| {
-            let link = s.links.get(id);
-            json!({
-                "id":id, "phone":p.phone, "name":p.name, "address":p.address,
-                "ssh":p.ssh.is_some(), "key_file":p.ssh.as_ref().is_some_and(|h| !h.identity.is_empty()),
-                "online":link.is_some(), "generation":link.map(|l|l.generation.to_string())
+        let peers: Vec<_> = s.book.peers.iter()
+            .filter(|(_, peer)| !cfg!(any(target_os = "ios", target_os = "android")) || peer.ssh.is_none())
+            .map(|(id, p)| {
+                let link = s.links.get(id);
+                json!({
+                    "id": id, "phone": p.phone, "name": p.name, "address": p.address,
+                    "ssh": p.ssh.is_some(), "key_file": p.ssh.as_ref().is_some_and(|h| !h.identity.is_empty()),
+                    "online": link.is_some(), "generation": link.map(|l| l.generation.to_string())
+                })
             })
-        }).collect();
+            .collect();
         json!({"name":self.name,"devices":peers})
     }
     fn update(&self) {
@@ -369,6 +382,21 @@ impl Devices {
                     pending: None,
                     stop: stop.clone(),
                 });
+                #[cfg(target_vendor = "apple")]
+                if self.discovery {
+                    let addr = addrs
+                        .iter()
+                        .find(|a| a.is_ipv4())
+                        .copied()
+                        .unwrap_or(address);
+                    if let Some(service) = super::bonjour::advertise(&code[..6], addr, 0) {
+                        let cancel = stop.clone();
+                        tokio::spawn(async move {
+                            let _ = timeout(Duration::from_secs(120), cancel.cancelled()).await;
+                            drop(service);
+                        });
+                    }
+                }
                 if self.relay.is_some() {
                     let d = self.clone();
                     let pin = code.clone();
@@ -419,8 +447,8 @@ impl Devices {
             }
             "device/pair" => {
                 let code = p["code"].as_str().ok_or("请输入配对码")?;
-                if code.len() != 12 || !code.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("请输入十二位配对码".into());
+                if !matches!(code.len(), 6 | 12) || !code.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("请输入六位配对码".into());
                 }
                 let parse = |s: &str| {
                     s.parse::<SocketAddr>()
@@ -431,10 +459,15 @@ impl Devices {
                         .ok_or("二维码无效，请重新扫描")
                 };
                 self.listen().await?;
-                let addr = match p["address"].as_str() {
-                    None if self.discovery => self.discover(code).await.ok(),
-                    None => None,
-                    Some(address) => Some(parse(address)?),
+                // QR carries the public room + the six private digits. For manual
+                // pairing only the room travels over discovery, never the PIN.
+                let full;
+                let (addr, code) = if code.len() == 6 {
+                    let (addr, room) = self.discover().await?;
+                    full = format!("{room}{code}");
+                    (Some(addr), full.as_str())
+                } else {
+                    (p["address"].as_str().map(parse).transpose()?, code)
                 };
                 let fallback = p["fallback"].as_str().map(parse).transpose()?;
                 let known = p["key"].as_str();
@@ -480,6 +513,7 @@ impl Devices {
                 self.update();
                 Ok(json!({}))
             }
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             "device/ssh" => self.ssh(p).await,
             _ => Err("未知设备操作".into()),
         }
@@ -537,43 +571,58 @@ impl Devices {
                     _=d.out.stop.cancelled()=>break,
                     packet=socket.recv_from(&mut buf)=>{
                         let Ok((len,from))=packet else{break};
-                        let Some(number)=buf[..len].strip_prefix(OFFER.as_bytes()) else{continue};
-                        if d.state.lock_ok().invite.as_ref().is_some_and(|c|c.expires>Instant::now()&&c.tries<5&&c.pending.is_none()&&number==&c.code.as_bytes()[..6]){
-                            let _=socket.send_to(&port.to_be_bytes(),from).await;
+                        if &buf[..len] != OFFER { continue; }
+                        let mut reply = [0; 8];
+                        reply[..2].copy_from_slice(&port.to_be_bytes());
+                        {
+                            let state = d.state.lock_ok();
+                            let Some(invite) = state.invite.as_ref().filter(|i|
+                                i.expires > Instant::now() && i.tries < 5 && i.pending.is_none()
+                            ) else { continue };
+                            reply[2..].copy_from_slice(&invite.code.as_bytes()[..6]);
                         }
+                        let _ = socket.send_to(&reply, from).await;
                     }
                 }
             }
         });
         Ok(bound.clone())
     }
-    async fn discover(&self, code: &str) -> Result<SocketAddr> {
+    async fn discover(&self) -> Result<(SocketAddr, String)> {
+        let missing = "未找到配对设备，请确认两端连接同一 Wi-Fi，或改用扫码";
+        if !self.discovery {
+            return Err(missing.into());
+        }
+        #[cfg(target_vendor = "apple")]
+        if let Ok(Some(found)) = timeout(Duration::from_secs(2), super::bonjour::browse(0)).await {
+            return Ok(found);
+        }
         let socket = UdpSocket::bind(("0.0.0.0", 0)).await?;
         socket.set_broadcast(true)?;
-        let _ = socket
-            .send_to(
-                format!("{OFFER}{}", &code[..6]).as_bytes(),
-                ("255.255.255.255", DISCOVERY),
-            )
-            .await?;
-        let mut buf = [0; 3];
+        socket
+            .send_to(OFFER, ("255.255.255.255", DISCOVERY))
+            .await
+            .map_err(|_| missing)?;
+        let mut buf = [0; 9];
         let own = self.state.lock_ok().book.port;
         let ips = if_addrs::get_if_addrs()?;
         timeout(Duration::from_millis(900), async {
             loop {
                 let (len, mut a) = socket.recv_from(&mut buf).await?;
                 let port = u16::from_be_bytes([buf[0], buf[1]]);
-                if len == 2
+                if len == 8
+                    && port != 0
+                    && buf[2..8].iter().all(u8::is_ascii_digit)
                     && a.port() == DISCOVERY
                     && !(port == own && ips.iter().any(|ip| ip.ip() == a.ip()))
                 {
                     a.set_port(port);
-                    return Ok(a);
+                    return Ok((a, std::str::from_utf8(&buf[2..8])?.to_owned()));
                 }
             }
         })
         .await
-        .map_err(|_| "未在局域网内找到设备")?
+        .map_err(|_| missing)?
     }
     async fn offer(self: Arc<Self>, code: String, stop: Cancel) {
         let Some(server) = self.relay.as_deref() else {
@@ -1074,6 +1123,7 @@ async fn read_packet(r: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Devices {
     async fn ssh(self: &Arc<Self>, p: &Value) -> Result<Value> {
         let old = if let Some(id) = p["device"].as_str() {
@@ -1092,7 +1142,7 @@ impl Devices {
         let host = if let Some(peer) = &old {
             peer.ssh.clone().ok_or("不是 SSH 主机")?
         } else {
-            let mut host: crate::ssh::Host = serde_json::from_value(p.clone())?;
+            let mut host: SshHost = serde_json::from_value(p.clone())?;
             host.host = label(&host.host)?;
             host.user = label(&host.user)?;
             if host.fingerprint.is_empty() {

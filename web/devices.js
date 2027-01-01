@@ -67,7 +67,7 @@ const devices = (() => {
   function update(data) {
     const old = peers;
     local = { id: '', name: data.name || '本机', phone: mobile, online: true };
-    peers = data.devices;
+    peers = mobile ? data.devices.filter((d) => !d.ssh) : data.devices;
     for (const d of old) {
       if (find(d.id)?.generation !== d.generation) initialized.delete(d.id);
     }
@@ -144,13 +144,13 @@ const devices = (() => {
     return b;
   }
   function menuFor(anchor, manage = false) {
-    const popup = !compact.matches && !manage;
+    const popup = !mobile && !compact.matches && !manage;
     const label = manage ? '管理设备' : '切换设备';
     const box = sheet(label, popup && anchor);
     chooser = () => {
       box.replaceChildren();
       if (popup) box.append(node('small', label, 'caption'));
-      if (manage)
+      if (manage && !mobile)
         box.append(
           node('p', 'Pie 设备配对后可以互相操作会话，在线时自动连接。SSH 主机使用独立登录。'),
         );
@@ -167,7 +167,14 @@ const devices = (() => {
         else if (d.id === selected) b.append(icon('check'));
         box.append(b);
       }
-      box.append(node('hr'), link(popup ? '添加设备…' : '添加设备', 'plus', pair));
+      if (box.childElementCount) box.append(node('hr'));
+      if (!mobile) box.append(link(popup ? '添加设备…' : '添加设备', 'plus', pair));
+      else if (manage) box.append(link('显示本机配对码', 'scan', pair));
+      else {
+        const row = node('div', null, 'pair-actions');
+        row.append(link('扫码配对', 'scan', scan), link('输入配对码', 'keypad', enter));
+        box.append(row);
+      }
       if (!manage)
         box.append(link(popup ? '管理设备…' : '管理设备', 'settings', () => menuFor(null, true)));
       if (!manage && (ios || document.body.classList.contains('mac')))
@@ -298,7 +305,7 @@ const devices = (() => {
     area.append(check);
     if (outgoing) {
       cleanup = cancel;
-      box.replaceChildren(node('p', '请在另一台设备上核对以下字符并允许配对。'), area);
+      box.replaceChildren(node('p', '请在另一台设备核对并允许配对。配对后双方可操作会话和执行工具。'), area);
       return;
     }
     const confirm = async (allow) => {
@@ -316,16 +323,15 @@ const devices = (() => {
     );
   }
   async function pair() {
-    const box = tabs(false);
+    const box = mobile ? sheet('本机配对码') : tabs(false);
     const area = node('div', null, 'device-code');
     const note = node('p', '配对后双方可操作会话和执行工具。');
     box.append(area, note);
-    const row = node('div', null, 'row');
-    row.append(
-      link('扫码配对', 'scan', scan),
-      link('输入配对码', 'keypad', () => enter()),
-    );
-    box.append(row);
+    if (!mobile) {
+      const row = node('div', null, 'row');
+      row.append(link('扫码配对', 'scan', scan), link('输入配对码', 'keypad', enter));
+      box.append(row);
+    }
     try {
       const { code, width, cells, relay } = await rpc('device/code');
       const expire = () => rpc('device/expire', { code }).catch(() => {});
@@ -344,7 +350,7 @@ const devices = (() => {
           ctx.fillRect((4 + (i % width)) * 6, (4 + Math.floor(i / width)) * 6, 6, 6);
       area.append(
         canvas,
-        node('strong', code.match(/.{3}/g).join(' '), 'pair-code'),
+        node('strong', code.slice(-6).match(/.{3}/g).join(' '), 'pair-code'),
         node('small', '2 分钟有效 · 请勿分享二维码或数字'),
       );
       const timer = setTimeout(() => {
@@ -406,27 +412,49 @@ const devices = (() => {
   }
   function enter() {
     const box = sheet('输入配对码');
-    box.append(node('p', '输入另一台设备二维码下方的数字。请保持两端配对页打开。'));
+    box.append(node('p', '连接同一 Wi-Fi，输入另一台设备二维码下方的 6 位数字。'));
     const form = node('form');
     box.append(form);
-    const digits = field(form, '配对码', '000 000 000 000');
+    const pin = node('div', null, 'pin');
+    const digits = node('input');
+    digits.setAttribute('aria-label', '配对码');
+    digits.autocomplete = 'one-time-code';
     digits.inputMode = 'numeric';
     digits.required = true;
-    digits.pattern = '[0-9]{12}';
-    digits.title = '请输入 12 位数字';
+    digits.pattern = '[0-9]{6}';
+    digits.title = '请输入 6 位数字';
+    const slots = Array.from({ length: 6 }, () => node('span'));
+    for (const slot of slots) slot.setAttribute('aria-hidden', 'true');
+    pin.append(digits, ...slots);
+    form.append(pin);
+    const submit = submitForm(form, '配对', () => join(box, { code: digits.value }));
+    submit.disabled = true;
     digits.oninput = () => {
-      digits.value = digits.value.replace(/[\s-]/g, '');
+      const value = digits.value.replace(/\D/g, '').slice(0, 6);
+      if (value !== digits.value) digits.value = value;
+      slots.forEach((slot, i) => (slot.textContent = value[i] || ''));
+      submit.disabled = value.length !== 6;
     };
-    submitForm(form, '配对', () => join(box, { code: digits.value }));
+    const highlight = () => {
+      slots.forEach((slot, i) => slot.classList.toggle('active', i === digits.selectionStart));
+    };
+    digits.onclick = (event) => {
+      const cell = Math.floor((event.clientX - pin.getBoundingClientRect().left) * 6 / pin.clientWidth);
+      const at = Math.min(digits.value.length, Math.max(0, cell));
+      digits.setSelectionRange(at, at);
+      highlight();
+    };
+    digits.addEventListener('selectionchange', highlight);
+    digits.addEventListener('input', highlight);
+    digits.addEventListener('focus', highlight);
+    digits.focus({ preventScroll: true });
   }
   async function scan() {
     const box = sheet('扫码配对');
+    if (mobile) p.classList.add('scanner');
     const video = node('video');
     video.muted = video.playsInline = true;
-    box.append(
-      video,
-      link('输入配对码', 'keypad', () => enter()),
-    );
+    box.append(video, link('输入配对码', 'keypad', enter));
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'environment' },
@@ -467,9 +495,10 @@ const devices = (() => {
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     } catch (e) {
-      if (!box.isConnected) return;
-      cleanup?.();
-      error(box, '无法扫码，请检查相机权限或输入配对码。');
+      if (!box.isConnected || !p.open) return;
+      const fallback = sheet('扫码配对');
+      error(fallback, '无法扫码，请检查相机权限或输入配对码。');
+      fallback.append(link('输入配对码', 'keypad', enter));
     }
   }
 
@@ -492,7 +521,7 @@ const devices = (() => {
       ['password', '密码'],
       ['file', '导入 SSH 密钥'],
     ];
-    if (!old && !mobile) choices.unshift(['path', 'SSH 密钥']);
+    if (!old) choices.unshift(['path', 'SSH 密钥']);
     if (old?.key_file) choices.splice(0, choices.length, ['saved', '已保存的密钥路径']);
     for (const [value, text] of choices) auth.add(new Option(text, value));
     const label = node('label', '认证方式');

@@ -1,20 +1,11 @@
 //! SSH carries unmodified stdio JSON-RPC. The remote command is constant.
 //! Pin the host key before sending any credentials. Never serialize a password.
+use super::devices::SshHost;
 use russh::{
     client,
     keys::{HashAlg, PrivateKeyWithHashAlg},
 };
-use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Host {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub fingerprint: String,
-    pub identity: String,
-}
 
 pub(super) struct Client(String);
 impl client::Handler for Client {
@@ -30,7 +21,7 @@ impl client::Handler for Client {
         Ok(self.0 == actual)
     }
 }
-impl Host {
+impl SshHost {
     pub async fn connect(
         &self,
         password: &str,
@@ -167,7 +158,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), async {
             let fp = fingerprint("127.0.0.1", port).await.unwrap();
             assert_eq!(fp, expected);
-            let mut host = Host {
+            let mut host = SshHost {
                 host: "127.0.0.1".into(),
                 port,
                 user: "test".into(),
