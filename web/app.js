@@ -95,6 +95,8 @@ function applyTheme() {
   const pref = localStorage.getItem('appearance') || 'system';
   const dark = pref === 'dark' || (pref === 'system' && systemDark.matches);
   document.documentElement.classList.toggle('dark', dark);
+  if (devices.ios && desktop && pref !== 'system')
+    desktop.invoke('appearance', { dark }).catch(console.warn);
   const toggle = $('theme');
   toggle.replaceChildren(icon(dark ? 'sun' : 'moon'));
   toggle.title = dark ? '切换浅色模式' : '切换深色模式';

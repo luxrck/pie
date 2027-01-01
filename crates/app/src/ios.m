@@ -18,8 +18,18 @@
 @end
 
 void pie_keyboard(WKWebView *view) {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+    // Pie draws its own header over the scrolling conversation.
+    if (@available(iOS 26.0, *)) view.scrollView.topEdgeEffect.hidden = YES;
+#endif
     [NSNotificationCenter.defaultCenter addObserver:view.scrollView
         selector:@selector(pieKeyboardFrameChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
+}
+
+void pie_appearance(WKWebView *view, bool dark) {
+    UIWindow *window = view.window;
+    window.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+    [window.rootViewController setNeedsStatusBarAppearanceUpdate];
 }
 
 typedef void (^PiePairResult)(const char *);

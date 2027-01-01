@@ -2306,7 +2306,7 @@ dialog.popover {
     --drawer-width: min(82.5vw, 348px, 100vw - 64px);
     --f7-panel-transition-duration: 190ms;
     --f7-panel-transition-timing-function: cubic-bezier(.18, .75, .25, 1);
-    --titlebar-height: calc(62px + env(safe-area-inset-top));
+    --titlebar-height: calc(52px + env(safe-area-inset-top));
     --safe-bottom: max(12px, env(safe-area-inset-bottom));
     --overlap: calc(var(--dock-height, 110px) + var(--safe-bottom));
     --ink: light-dark(#171719, #f8f8fa);
@@ -2350,10 +2350,7 @@ dialog.popover {
   }
   .mobile main {
     position: relative;
-    background:
-      radial-gradient(ellipse 86% 23% at 8% 106%, light-dark(#c6e4ff94, #29447650), transparent),
-      radial-gradient(ellipse 86% 24% at 97% 106%, light-dark(#e6defa99, #442a6860), transparent),
-      var(--canvas);
+    background: var(--canvas);
   }
   .mobile #scroll {
     margin-top: calc(-1 * var(--titlebar-height));
@@ -2361,15 +2358,14 @@ dialog.popover {
     padding-block: var(--titlebar-height) var(--overlap);
     scroll-padding-block: var(--titlebar-height) var(--overlap);
     scrollbar-gutter: auto;
+    mask-image: linear-gradient(black calc(100% - var(--safe-bottom) - 40px), transparent calc(100% - var(--safe-bottom)));
   }
   .mobile main header {
     z-index: 1;
     pointer-events: none;
-    background: linear-gradient(
-      var(--canvas) 20%,
-      color-mix(in srgb, var(--canvas) 88%, transparent) 70%,
-      transparent
-    );
+    background: linear-gradient(var(--canvas) env(safe-area-inset-top), color-mix(in srgb, var(--canvas) 80%, transparent));
+    -webkit-backdrop-filter: blur(16px);
+    backdrop-filter: blur(16px);
   }
   .mobile main header > * {
     pointer-events: auto;
@@ -2388,7 +2384,7 @@ dialog.popover {
     width: 11px;
   }
   .mobile:not(.windows) #toolbar {
-    padding-inline: 14px;
+    padding-inline: 16px;
     gap: 8px;
   }
   .mobile:not(.windows) #toolbar .icon {
@@ -2402,15 +2398,28 @@ dialog.popover {
     height: 22px;
     stroke-width: 1.9;
   }
-  .mobile #toolbar .icon,
-  .mobile #composer,
   .mobile #completions,
   .mobile #panel.menu,
-  .mobile #bottom,
   .mobile #activity:not(:empty) {
     background: var(--f7-glass-bg-color, var(--canvas));
     box-shadow: var(--f7-glass-shadow, none);
     border: 1px solid var(--divider);
+  }
+  .mobile #toolbar .icon,
+  .mobile #bottom,
+  .mobile #composer {
+    background: light-dark(#ffffffcc, #303030e6);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid var(--divider);
+    box-shadow: 0 2px 8px #00000006;
+  }
+  .mobile #bottom {
+    left: auto;
+    right: 12px;
+    bottom: calc(100% + 4px);
+    transform: none;
+    color: var(--ink);
   }
   .mobile #feed,
   .mobile #outbox,
@@ -2445,16 +2454,17 @@ dialog.popover {
     margin-bottom: var(--safe-bottom);
   }
   .mobile #composer {
-    border-radius: 31px;
-    padding: 0 10px 8px 18px;
+    border-radius: 28px;
+    padding: 0 10px 12px 18px;
+    box-shadow: 0 4px 16px #0000000d, 0 1px 3px #00000005;
   }
   .mobile .draft {
     font-size: 17px;
     margin: 0 -10px 0 -18px;
   }
   .mobile #input {
-    padding: 15px 10px 10px 20px;
-    min-height: 49px;
+    padding: 16px 16px 14px 18px;
+    min-height: 54px;
     line-height: 24px;
     max-height: min(28dvh, 146px);
   }
@@ -2523,7 +2533,7 @@ dialog.popover {
     border: 0;
     background: var(--side);
     color: var(--ink);
-    padding: calc(env(safe-area-inset-top) + 8px) 12px var(--safe-bottom);
+    padding: calc(env(safe-area-inset-top) + 4px) 12px var(--safe-bottom);
     backdrop-filter: none;
   }
   .mobile #shade {
@@ -2662,11 +2672,16 @@ dialog.popover {
       --f7-glass-shadow: none;
     }
     .mobile #history,
+    .mobile #toolbar .icon,
+    .mobile #composer,
+    .mobile #bottom,
     .mobile #panel.devices,
     .mobile #panel.session-search,
     .mobile main header {
+      -webkit-backdrop-filter: none;
       backdrop-filter: none;
       background: var(--canvas);
+      box-shadow: none;
     }
   }
 }

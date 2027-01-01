@@ -46,6 +46,21 @@ fn send(server: State<'_, Server>, message: Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+// The iOS window owns the status bar. CSS color-scheme only affects WebKit.
+#[cfg(target_os = "ios")]
+#[tauri::command]
+fn appearance(webview: tauri::Webview, dark: bool) -> Result<(), String> {
+    unsafe extern "C" {
+        fn pie_appearance(view: *mut std::ffi::c_void, dark: bool);
+    }
+    webview
+        .with_webview(move |platform| {
+            // SAFETY: Tauri supplies the live WKWebView on the main thread.
+            unsafe { pie_appearance(platform.inner().cast(), dark) }
+        })
+        .map_err(|e| e.to_string())
+}
+
 // The camera preview and the numeric keypad stay in UIKit. Only the scanned
 // invitation or six typed digits cross the boundary to the local device UI.
 #[cfg(target_os = "ios")]
@@ -99,7 +114,9 @@ pub fn run() {
                 })?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![connect, send, pair_input]);
+        .invoke_handler(tauri::generate_handler![
+            connect, send, appearance, pair_input
+        ]);
     #[cfg(not(target_os = "ios"))]
     let builder = builder.invoke_handler(tauri::generate_handler![connect, send]);
     builder.run(tauri::generate_context!()).expect("启动 Pie");

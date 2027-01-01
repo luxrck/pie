@@ -144,15 +144,22 @@ test('Framework7 moves the mobile toolbar with the conversation but not the keyb
   page.on('pageerror', e => errors.push(e.message));
   page.setDefaultTimeout(3000);
   await page.addInitScript(() => {
+    window.appearances = [];
     window.__TAURI__ = { core: {
       Channel: class {},
-      invoke: () => new Promise(() => {}),
+      invoke: (method, args) => {
+        if (method !== 'appearance') return new Promise(() => {});
+        window.appearances.push(args.dark);
+        return Promise.resolve();
+      },
     } };
   });
   await page.goto(require('node:url').pathToFileURL(path.resolve(__dirname, '../web/index.html')).href);
   const toolbar = () => page.locator('#sidebar').boundingBox();
   const initial = await toolbar();
   assert.equal(initial.width, 44);
+  assert.equal(initial.x, 16);
+  assert.equal(initial.y + initial.height / 2, 26);
   assert.equal(await page.evaluate(() => ui.theme), 'ios');
   // The keyboard shrinks the viewport without moving the top buttons.
   const before = await page.locator('#composer').boundingBox();
@@ -230,9 +237,15 @@ test('Framework7 moves the mobile toolbar with the conversation but not the keyb
   assert.deepEqual(await toolbar(), initial);
   await page.emulateMedia({ contrast: 'more' });
   assert.ok(await page.isVisible('#sidebar'));
+  assert.equal(await page.locator('#composer').evaluate(el => getComputedStyle(el).backdropFilter), 'none');
   await page.emulateMedia({ contrast: 'no-preference', colorScheme: 'dark' });
+  assert.match(await page.locator('#composer').evaluate(el => getComputedStyle(el).backdropFilter), /blur/);
   assert.deepEqual(await toolbar(), initial);
   await page.waitForFunction(() => document.documentElement.classList.contains('dark'));
+  // System appearance follows UIKit until the user explicitly overrides it.
+  assert.deepEqual(await page.evaluate(() => window.appearances), []);
+  await page.evaluate(() => { $('theme').click(); $('theme').click(); });
+  assert.deepEqual(await page.evaluate(() => window.appearances), [false, true]);
   // A lifted session stays in its slot, even when the list refreshes underneath it.
   await page.evaluate(() => {
     sessions = Array.from({ length: 10 }, (_, i) => ({
