@@ -485,7 +485,8 @@ function receive(msg, source = '') {
     if (msg.method.startsWith('task/') && taskSearchOpen()) refreshTaskSearch();
     if (!commands.inAgent() && msg.method.startsWith('turn/')) commands.hide();
     if (msg.method.startsWith('tab/')) commands.renderTab();
-    if (msg.method === 'message/delta' || msg.method === 'reasoning/delta') updateDraft();
+    if (['message/delta', 'reasoning/delta', 'tool/delta'].includes(msg.method)) updateStream();
+    else if (msg.method.startsWith('ui/') || msg.method === 'step/started') updateActivity();
     else schedule();
   }
   if (msg.method.startsWith('turn/') || msg.method === 'session/closed') sidebar();
@@ -648,7 +649,8 @@ function sidebar(animate = false) {
     content.append(row);
   }
   if (!group) content.append(node('div', '暂无会话', 'group'));
-  nav.replaceChildren(content);
+  // Keep the spinner, focus and hover state of rows that did not change.
+  reconcile(nav, content);
   if (old.size)
     for (const el of nav.querySelectorAll('.session')) {
       const dy = old.get(el.dataset.id) - el.getBoundingClientRect().top;
@@ -720,7 +722,10 @@ function showConversation(data) {
   if (path) crumbs.scrollLeft = crumbs.scrollWidth;
 }
 function select(s) {
-  if (current === s && !compact.matches && !$('scroll').hidden && !commands.inAgent()) return;
+  if (current === s && !$('scroll').hidden && !commands.inAgent()) {
+    if (compact.matches) fold(true);
+    return;
+  }
   saveConversation();
   commands.reset();
   if ($('panel').open) $('panel').close();
@@ -1103,7 +1108,7 @@ async function submit(retry = false, message, opposite = false) {
 
 function copyButton(text, label = false) {
   const b = iconButton('copy', '复制', async () => {
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(typeof text === 'function' ? text() : text);
     b.replaceChildren(icon('check'));
     if (label) b.append('已复制');
     setTimeout(() => {
@@ -1193,6 +1198,33 @@ function table(lines) {
   wrap.append(el);
   return wrap;
 }
+// Appending to the text node preserves selections. The tool buffer can also
+// drop old output at its size limit, in which case replace the text.
+function streamText(el, text) {
+  const first = el.firstChild;
+  if (first?.nodeType === Node.TEXT_NODE && text.startsWith(first.data)) {
+    if (first.length < text.length) first.appendData(text.slice(first.length));
+  } else el.textContent = text;
+}
+// Session rows and Markdown blocks are flat lists with self-contained actions.
+function reconcile(parent, content) {
+  const children = Array.from(content.children);
+  children.forEach((next, i) => {
+    const old = parent.children[i];
+    if (!old) return parent.append(next);
+    if (old.isEqualNode(next)) return;
+    if (old.matches('p') && next.matches('p') && !old.children.length && !next.children.length)
+      streamText(old, next.textContent);
+    else if (
+      old.matches('.block') &&
+      next.matches('.block') &&
+      old.firstChild.isEqualNode(next.firstChild)
+    )
+      streamText(old.lastChild, next.lastChild.textContent);
+    else old.replaceWith(next);
+  });
+  while (parent.childElementCount > children.length) parent.lastElementChild.remove();
+}
 function prose(text) {
   const el = node('article', null, 'assistant');
   // Model output stays text, including inside code blocks.
@@ -1202,8 +1234,9 @@ function prose(text) {
       const code = part.slice(header?.[0].length || 0).replace(/\n$/, '');
       const block = node('div', null, 'block');
       const row = node('div', header?.[1].trim() || '代码', 'row');
-      row.append(copyButton(code, true));
-      block.append(row, node('pre', code));
+      const pre = node('pre', code);
+      row.append(copyButton(() => pre.textContent, true));
+      block.append(row, pre);
       el.append(block);
       continue;
     }
@@ -1315,15 +1348,20 @@ function updateBottom() {
   const scroll = $('scroll');
   $('bottom').hidden = scroll.hidden || nearBottom(scroll);
 }
-function updateDraft() {
+const streamingTools = new Map();
+function updateStream() {
   if (frame || commands.inAgent() || $('scroll').hidden) return;
   frame = requestAnimationFrame(() => {
     frame = null;
     const scroll = $('scroll');
     const follow = nearBottom(scroll);
+    for (const [id, pre] of streamingTools) {
+      const text = current?.calls?.[id]?.text;
+      if (text != null) streamText(pre, text);
+    }
     renderDraft();
     if (follow) scroll.scrollTop = scroll.scrollHeight;
-    controls();
+    updateActivity();
     updateBottom();
   });
 }
@@ -1343,7 +1381,7 @@ function renderDraft() {
   } else details?.remove();
   const body = live.querySelector('article');
   if (!draft?.text) body?.remove();
-  else if (body) body.replaceWith(prose(draft.text));
+  else if (body) reconcile(body, prose(draft.text));
   else live.append(prose(draft.text));
   if (live.childElementCount) $('welcome').hidden = true;
 }
@@ -1403,7 +1441,7 @@ function renderMessages(s, force = false) {
     scroll = $('scroll'),
     feed = $('feed');
   const position = force ? current?.positions?.get(conversationKey()) : capturePosition();
-  // During tool updates the prefix through the last user input is immutable.
+  // User inputs and completed tool batches are stable for this message list.
   // Preserve its DOM, image observers, scroll position and text selection.
   const messages = s?.messages || [];
   const keep = !force && renderedPrefix?.messages === messages ? renderedPrefix : null;
@@ -1413,6 +1451,7 @@ function renderMessages(s, force = false) {
 
   const content = document.createDocumentFragment();
   const calls = new Map();
+  streamingTools.clear();
   const last = messages.at(-1);
   for (let i = keep?.count || 0; i < messages.length; i++) {
     const m = messages[i];
@@ -1430,6 +1469,7 @@ function renderMessages(s, force = false) {
       if (prev) prev.view.replaceWith(view);
       else content.append(view);
       calls.delete(m.call_id);
+      if (!calls.size) prefix = { messages, count: i + 1, end: content.lastChild };
       continue;
     }
     if (m.reasoning) {
@@ -1455,8 +1495,11 @@ function renderMessages(s, force = false) {
       calls.set(c.id, { view, fn });
     }
   }
-  for (const [id, c] of Object.entries(s?.calls || {}))
-    if (!calls.has(id)) content.append(toolCard(c));
+  for (const [id, c] of Object.entries(s?.calls || {})) {
+    const view = calls.get(id)?.view || toolCard(c);
+    if (!calls.has(id)) content.append(view);
+    streamingTools.set(id, view.querySelector('pre'));
+  }
   if (
     main &&
     last &&
@@ -1504,8 +1547,10 @@ function renderMessages(s, force = false) {
     scroll.querySelectorAll('details').forEach((d, i) => {
       const top = position.expanded[i];
       if (top == null) return;
-      d.open = top !== false;
-      d.ontoggle?.();
+      if (d.open !== (top !== false)) {
+        d.open = top !== false;
+        d.ontoggle?.();
+      }
       if (d.open) d.querySelector('pre').scrollTop = top;
     });
   }

@@ -1271,19 +1271,33 @@ body.resizing {
     position: fixed;
     inset: 0 auto 0 0;
     z-index: 2;
+    width: min(79vw, 348px);
+    padding-bottom: calc(10px + env(safe-area-inset-bottom));
+    transition: transform 210ms ease, box-shadow 210ms ease;
+  }
+  aside[inert] {
+    margin-left: 0;
+    transform: translateX(-100%);
   }
   #resizer {
     display: none;
   }
-  body:not(.fold) aside {
+  aside:not([inert]) {
     box-shadow: 4px 0 36px #0002;
   }
-  body:not(.fold) #shade {
+  #shade {
     display: block;
     position: fixed;
     inset: 0;
     z-index: 1;
     background: #0002;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 210ms ease;
+  }
+  aside:not([inert]) + #shade {
+    opacity: 1;
+    pointer-events: auto;
   }
   #feed,
   #outbox,
@@ -1365,9 +1379,6 @@ button,
 }
 summary .right {
   transition: transform 160ms;
-}
-details[open] pre {
-  animation: reveal 160ms ease-out;
 }
 @keyframes reveal {
   from {
@@ -1883,11 +1894,14 @@ main header:has(#host:not([hidden])) {
     padding-top: env(safe-area-inset-top);
   }
   body:not(.windows) #toolbar {
-    padding-top: env(safe-area-inset-top);
+    width: 100%;
+    pointer-events: none;
+    transition: width 210ms ease;
   }
   body:not(.windows) #toolbar .icon {
     width: 36px;
     height: 40px;
+    pointer-events: auto;
   }
   body:not(.windows) #toolbar svg {
     width: 20px;
@@ -1911,25 +1925,17 @@ main header:has(#host:not([hidden])) {
     padding: 0 6px;
     font-size: 16px;
   }
-  body:not(.windows).fold #toolbar #search {
-    display: none;
-  }
-  body:not(.windows).fold #toolbar #new {
-    position: fixed;
-    right: 9px;
-  }
-  body:not(.windows):not(.fold) #toolbar {
-    width: min(79vw, 348px);
-  }
-  body:not(.windows):not(.fold) #toolbar #search {
+  body:not(.windows) #toolbar #search {
     margin-left: auto;
+    transition: opacity 160ms ease, visibility 160ms;
   }
-  aside {
+  body:not(.windows) #toolbar:has(+ aside[inert]) #search {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  body:not(.windows) #toolbar:has(+ aside:not([inert])) {
     width: min(79vw, 348px);
-    padding-bottom: calc(10px + env(safe-area-inset-bottom));
-  }
-  .fold aside {
-    margin-left: max(-79vw, -348px);
   }
   #sessions,
   aside,
@@ -2061,9 +2067,6 @@ main header:has(#host:not([hidden])) {
     height: 44px;
     border-radius: 50%;
     color: var(--ink);
-  }
-  .ios:not(.windows).fold #toolbar #new {
-    right: 14px;
   }
   .ios:not(.windows) #toolbar svg {
     width: 22px;

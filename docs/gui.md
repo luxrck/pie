@@ -121,7 +121,7 @@ purpose = "text_recognition"
 
 ## 浏览器回归测试
 
-`tests/web.cjs` 使用临时会话和本机模拟模型，覆盖侧栏拖动、子任务搜索与切换、上下文圆环、Markdown 表格、回到底部按钮和流式思考卡片。测试需要 Node.js、`playwright-core` 和 Chromium。可用环境变量 `CHROMIUM` 指定浏览器可执行文件路径。
+`tests/web.cjs` 使用临时会话和本机模拟模型，覆盖流式输出时的卡片与滚动位置保持、侧栏拖动、子任务搜索与切换、上下文圆环、Markdown 表格、回到底部按钮和流式思考卡片。测试需要 Node.js、`playwright-core` 和 Chromium。可用环境变量 `CHROMIUM` 指定浏览器可执行文件路径。
 
 ```sh
 cargo build --all-features

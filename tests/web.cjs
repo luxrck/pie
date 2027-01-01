@@ -63,6 +63,77 @@ test('only the Windows desktop combines navigation and window controls', async (
   }
 });
 
+test('streaming and sidebar refresh keep visible content in place', async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 810 }, hasTouch: true });
+  await page.addInitScript(() => {
+    window.__TAURI__ = { core: { Channel: class {}, invoke: () => new Promise(() => {}) } };
+  });
+  await page.goto(require('node:url').pathToFileURL(path.resolve(__dirname, '../web/index.html')).href);
+  const result = await page.evaluate(async () => {
+    const tick = () => new Promise((resolve) => requestAnimationFrame(resolve));
+    connecting = false;
+    const s = {
+      session_id: 'a', title: 'Test', seq: 0, turn_id: 't',
+      calls: { x: { name: 'bash', text: 'line\n'.repeat(50), status: 'running' } },
+      messages: [
+        { role: 'user', text: 'hello' },
+        { role: 'assistant', tool_calls: [{ id: 'x', function: { name: 'bash', arguments: '{}' } }] },
+      ],
+    };
+    opened.set('a', s);
+    sessions = [s];
+    select(s);
+    const tool = $('feed').querySelector('details');
+    tool.open = true;
+    await tick();
+    const pre = tool.querySelector('pre');
+    pre.scrollTop = 60;
+    const row = $('sessions').querySelector('.busy');
+    const emit = (method, data) => receive({
+      method, params: { session_id: 'a', seq: s.seq + 1, ...data },
+    });
+    for (let i = 0; i < 6; i++) {
+      emit('tool/delta', { call_id: 'x', delta: String(i) });
+      await tick();
+    }
+    sidebar();
+    const keptTool = pre.isConnected && tool.open && pre.scrollTop === 60 &&
+      pre.textContent.endsWith('012345') && !pre.getAnimations().length;
+    const keptRow = row.isConnected;
+    emit('message/started', { message_id: 'm' });
+    emit('message/delta', { message_id: 'm', delta: 'first\n\nsecond' });
+    await tick();
+    const body = $('live').querySelector('article');
+    const first = body.firstChild, last = body.lastChild;
+    emit('message/delta', { message_id: 'm', delta: ' paragraph' });
+    await tick();
+    emit('message/delta', { message_id: 'm', delta: '\n\n```sh\n' + 'x'.repeat(150) });
+    await tick();
+    const code = body.querySelector('pre');
+    code.scrollLeft = 30;
+    emit('message/delta', { message_id: 'm', delta: 'end' });
+    await tick();
+    let copied;
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: (text) => { copied = text; } } });
+    body.querySelector('.block button').click();
+    await tick();
+    fold(false);
+    select(s);
+    return {
+      keptTool, keptRow,
+      keptCode: code.isConnected && code.scrollLeft === 30 && copied === 'x'.repeat(150) + 'end',
+      keptText: first.isConnected && last.isConnected && last.textContent === 'second paragraph',
+      folded: $('history').inert && getComputedStyle($('shade')).pointerEvents === 'none',
+    };
+  });
+  assert.deepEqual(result, { keptTool: true, keptRow: true, keptCode: true, keptText: true, folded: true });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.click('#sidebar');
+  assert.equal(await page.locator('aside').evaluate((el) => el.getAnimations().length), 0);
+});
+
 test('Mac dictation revises only the selection, never sends or overwrites another draft', async (t) => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
   t.after(() => browser.close());
