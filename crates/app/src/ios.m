@@ -25,6 +25,28 @@ void pie_toolbar_icon(UIButtonConfiguration *config, bool compose) {
     config.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+// Keep the WebView's drawer in place while UIKit presents the destructive action.
+void pie_device_menu(UIView *view, const char *name, const double *anchor, bool dark,
+                     void (^done)(uint8_t)) {
+    UIViewController *root = view.window.rootViewController;
+    if (!root || root.presentedViewController) {
+        done(false);
+        return;
+    }
+    UIAlertController *menu = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithUTF8String:name]
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    menu.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+    [menu addAction:[UIAlertAction actionWithTitle:@"删除设备" style:UIAlertActionStyleDestructive
+        handler:^(__unused UIAlertAction *action) { done(true); }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel
+        handler:^(__unused UIAlertAction *action) { done(false); }]];
+    UIPopoverPresentationController *popover = menu.popoverPresentationController;
+    popover.sourceView = view;
+    popover.sourceRect = CGRectMake(anchor[0], anchor[1], anchor[2], anchor[3]);
+    [root presentViewController:menu animated:YES completion:nil];
+}
+
 typedef void (^PiePairResult)(const char *);
 
 @interface PiePairing : UIViewController <AVCaptureMetadataOutputObjectsDelegate>

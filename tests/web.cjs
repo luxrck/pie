@@ -907,7 +907,14 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
           invoke: async (method, args) => {
             if (method === 'connect') window.events = args.events;
             else if (method === 'send') await window.writeRpc(args.message);
-            else if (method === 'pair_input') {
+            else if (method === 'device_menu') {
+              return new Promise(resolve => {
+                window.deviceMenu = { ...args, choose: confirmed => {
+                  window.deviceMenu = null;
+                  resolve(confirmed);
+                } };
+              });
+            } else if (method === 'pair_input') {
               window.camera = args.camera;
               return window.pairResult ?? null;
             } else if (method === 'cloud') {
@@ -1072,7 +1079,8 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await mac.getByText('完成', { exact: true }).click();
   await phone.fill('#input', 'phone draft');
   await phone.click('#host');
-  assert.equal(await phone.locator('.device-status.online').count(), 2);
+  assert.equal(await phone.locator('.device-list .device-status.online').count(), 2);
+  assert.equal(await phone.locator('#device .device-status.online').count(), 1);
   await phone.locator('.device-row').nth(1).click();
   await phone.waitForSelector('.session');
   assert.equal(await phone.locator('#cwd').isVisible(), true);
@@ -1151,16 +1159,46 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.waitForSelector('#panel', { state: 'hidden' });
   await phone.click('#host');
   assert.deepEqual(await deviceIds(), [remote, '']);
-  const remove = phone.getByRole('button', { name: '删除设备', exact: true });
   async function holdDevice(row) {
     await phone.evaluate(() => Promise.all($('panel').getAnimations().map(a => a.finished)));
     const item = await row.boundingBox();
     await finger('touchStart', { x: 95, y: item.y + item.height / 2 });
-    await remove.waitFor();
+    await phone.waitForFunction(() => !!window.deviceMenu);
     await finger('touchEnd');
+    assert.deepEqual(await row.boundingBox(), item);
   }
   await holdDevice(deviceRows.first());
-  await remove.click();
+  await phone.evaluate(() => window.deviceMenu.choose(false));
+  assert.deepEqual(await deviceIds(), [remote, '']);
+  assert.equal(await phone.evaluate(() => devices.selected), remote);
+  // Simulate connection notifications without replacing the real test socket.
+  // The same RPC connection cannot be initialized twice.
+  await phone.evaluate(() => {
+    const live = send, result = initialized.get(devices.selected);
+    send = (message, device) => {
+      if (message.method !== 'initialize' || !device) return live(message, device);
+      send = live;
+      receive({ id: message.id, result }, device);
+    };
+  });
+  for (const connecting of [false, true]) {
+    await phone.evaluate(async connecting => {
+      const params = await rpc('device/list');
+      Object.assign(params.devices[0], { online: false, connecting, generation: null });
+      window.events.onmessage({ method: 'device/changed', params });
+    }, connecting);
+    const footer = phone.locator('#device .device-status');
+    assert.equal(await footer.locator('.spinner').count(), Number(connecting));
+    assert.equal(await footer.evaluate(el => el.outerHTML),
+      await deviceRows.first().locator('.device-status').evaluate(el => el.outerHTML));
+    assert.match(await phone.locator('#device').getAttribute('aria-label'), connecting ? /连接中/ : /离线/);
+  }
+  await phone.evaluate(async () => {
+    window.events.onmessage({ method: 'device/changed', params: await rpc('device/list') });
+  });
+  await phone.waitForFunction(() => !connecting && current && !!document.querySelector('#device .online'));
+  await holdDevice(deviceRows.first());
+  await phone.evaluate(() => window.deviceMenu.choose(true));
   await phone.waitForFunction(
     () => !connecting && !devices.selected && document.querySelectorAll('.device-row').length === 1,
   );
@@ -1176,7 +1214,8 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(await deviceRows.nth(1).locator('.spinner').count(), 1);
   const away = phone.getByRole('button', { name: 'Offline，离线' });
   await holdDevice(away);
-  await phone.getByRole('button', {name: '取消', exact: true}).click();
+  assert.equal(await phone.evaluate(() => window.deviceMenu.name), 'Offline');
+  await phone.evaluate(() => window.deviceMenu.choose(false));
   await addDevice();
   await phone.getByText('显示本机配对码').click();
   await phone.waitForSelector('.pair-code');

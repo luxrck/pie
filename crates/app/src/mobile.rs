@@ -133,6 +133,51 @@ async fn toolbar(
     Ok(rx.await.unwrap_or(false))
 }
 
+#[cfg(target_os = "ios")]
+#[tauri::command]
+async fn device_menu(
+    webview: tauri::Webview,
+    name: String,
+    anchor: [f64; 4],
+    dark: bool,
+) -> Result<bool, String> {
+    use block2::RcBlock;
+    use std::ffi::{CString, c_char, c_void};
+    unsafe extern "C" {
+        fn pie_device_menu(
+            view: *mut c_void,
+            name: *const c_char,
+            anchor: *const f64,
+            dark: bool,
+            done: *mut c_void,
+        );
+    }
+    let name = CString::new(name).map_err(|_| "设备名称无效")?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    webview
+        .with_webview(move |platform| {
+            let sender = std::cell::Cell::new(Some(tx));
+            let done = RcBlock::new(move |confirmed: u8| {
+                if let Some(tx) = sender.take() {
+                    let _ = tx.send(confirmed != 0);
+                }
+            });
+            // SAFETY: The main-thread call borrows the view, UTF-8 name and four
+            // coordinates. UIKit copies the callback into its action handlers.
+            unsafe {
+                pie_device_menu(
+                    platform.inner().cast(),
+                    name.as_ptr(),
+                    anchor.as_ptr(),
+                    dark,
+                    RcBlock::as_ptr(&done).cast(),
+                )
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rx.await.unwrap_or(false))
+}
+
 // The camera preview and the numeric keypad stay in UIKit. Only the scanned
 // invitation or six typed digits cross the boundary to the local device UI.
 #[cfg(target_os = "ios")]
@@ -182,6 +227,7 @@ pub fn run() {
         connect,
         send,
         toolbar,
+        device_menu,
         pair_input,
         crate::cloud::cloud
     ]);

@@ -774,10 +774,12 @@ function select(s) {
   }
   saveConversation();
   commands.reset();
-  if ($('panel').open) $('panel').close();
+  // A reconnect can restore a session underneath the iOS device picker.
+  const picker = $('panel').open && $('panel').querySelector('.device-list');
+  if ($('panel').open && !picker) $('panel').close();
   current = s;
   if (s) s.unread = false;
-  if (compact.matches) fold(true);
+  if (compact.matches && !picker) fold(true);
   sidebar();
   showConversation(s);
 }

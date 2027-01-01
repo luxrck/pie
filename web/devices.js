@@ -21,6 +21,14 @@ const devices = (() => {
   const status = (d) => d.online ? '在线' : d.connecting ? '连接中' : '离线';
   const short = (d) => d.name + (d.online ? '' : ' · ' + status(d));
 
+  function badge(d) {
+    const el = node('i', null, 'device-status');
+    el.append(icon(symbol(d)));
+    if (d.online) el.classList.add('online');
+    else if (d.connecting) el.append(icon('spinner'));
+    return el;
+  }
+
   function header() {
     const d = find(selected);
     if (!d) return;
@@ -30,12 +38,16 @@ const devices = (() => {
         !compact.matches &&
         !selected &&
         !document.body.classList.contains('fold');
-      b.replaceChildren(
-        icon(symbol(d)),
-        node('span', short(d)),
+      const sidebar = ios && b.id === 'device';
+      const content = node('div');
+      content.append(
+        sidebar ? badge(d) : icon(symbol(d)),
+        node('span', sidebar ? d.name : short(d)),
         icon(b.id === 'host' ? 'down' : 'both'),
       );
+      reconcile(b, content);
       b.title = '切换设备 · ' + d.name;
+      if (sidebar) b.setAttribute('aria-label', b.title + '，' + status(d));
     }
   }
   function route(msg) {
@@ -84,18 +96,20 @@ const devices = (() => {
       warn(d.name + ' 已离线');
     } else if (d.online && previous?.generation !== d.generation) {
       interrupt();
-      action(() => switchTo(selected, true))();
+      action(() => switchTo(selected, 'reconnect'))();
     }
   }
-  async function switchTo(id, reconnect = false) {
+  async function switchTo(id, reason = 'select') {
     if (switching) return;
+    const reconnect = reason === 'reconnect';
     const d = find(id);
     if (!d?.online) return d?.ssh ? ssh(d) : undefined;
     if (!reconnect && (creating || forking.size || [...opened.values()].some((s) => s.sending)))
       throw Error('正在提交，请稍后切换设备');
     switching = true;
     try {
-      await dismiss();
+      const picker = reason !== 'select' && p.open && p.querySelector('.device-list');
+      if (!picker) await dismiss();
       if (id === selected && !connecting) return;
       clearTimeout(selectionTimer);
       saveConversation();
@@ -123,7 +137,7 @@ const devices = (() => {
       await initialize();
       if (previous?.id && sessions.some((r) => r.session_id === previous.id))
         await openSession(previous.id);
-      if (compact.matches && !current) fold(false);
+      if (compact.matches && !current && !picker) fold(false);
     } finally {
       switching = false;
     }
@@ -213,7 +227,7 @@ const devices = (() => {
       );
     });
     box.append(list, add);
-    let drag, frame, hold;
+    let drag, frame, hold, menuOpen = false;
     let order = JSON.parse(localStorage.getItem('device-order') || '[]');
     const ids = () => Array.from(list.children, (row) => row.dataset.id);
     function move(from, to) {
@@ -231,22 +245,32 @@ const devices = (() => {
         if (!d) continue;
         const row = node('div', null, 'device-item');
         row.dataset.id = id;
-        const b = button('', () => switchTo(id));
+        const b = button('', () => !menuOpen && switchTo(id));
         b.className = 'device-row';
         b.setAttribute('aria-label', d.name + '，' + status(d));
         b.setAttribute('aria-pressed', id === selected);
         b.setAttribute('aria-disabled', !d.online);
-        const badge = node('i', null, 'device-status');
-        badge.append(icon(symbol(d)));
-        if (d.online) badge.classList.add('online');
-        else if (d.connecting) badge.append(icon('spinner'));
-        b.append(badge, node('span', d.name));
+        b.append(badge(d), node('span', d.name));
         if (id === selected) b.append(icon('check'));
         if (id) {
           b.setAttribute('aria-haspopup', 'dialog');
-          b.oncontextmenu = (e) => {
+          b.oncontextmenu = async (e) => {
             e.preventDefault();
-            if (b.isConnected && !drag && find(id)) remove(find(id));
+            if (menuOpen || drag || !b.isConnected || !find(id)) return;
+            menuOpen = true;
+            const { x, y, width, height } = b.getBoundingClientRect();
+            try {
+              const confirmed = await desktop.invoke('device_menu', {
+                name: d.name,
+                anchor: [x, y, width, height],
+                dark: document.documentElement.classList.contains('dark'),
+              });
+              if (confirmed && p.open && list.isConnected && find(id)) await forget(id);
+            } catch (err) {
+              if (list.isConnected) error(box, err);
+            } finally {
+              menuOpen = false;
+            }
           };
         }
         row.append(b);
@@ -334,7 +358,7 @@ const devices = (() => {
     };
     list.onpointerup = list.onpointercancel = list.onlostpointercapture = stop;
     list.addEventListener('touchend', (e) => {
-      if (!list.isConnected && e.cancelable) e.preventDefault();
+      if ((menuOpen || !list.isConnected) && e.cancelable) e.preventDefault();
     }, { passive: false });
     cleanup = stop;
   }
@@ -400,23 +424,24 @@ const devices = (() => {
     return apply('read');
   }
 
+  async function forget(id) {
+    if (selected === id) await switchTo('', 'remove');
+    await rpc('device/remove', { device: id });
+    saved.delete(id);
+    localStorage.removeItem('recent-dirs/' + id);
+    if (ios) {
+      const order = JSON.parse(localStorage.getItem('device-order') || '[]');
+      localStorage.setItem('device-order', JSON.stringify(order.filter((key) => key !== id)));
+    }
+  }
   function remove(d) {
-    const box = sheet(ios ? d.name : '移除 ' + d.name + '？');
-    if (!ios)
-      box.append(node('p', d.ssh ? '移除登录信息和已保存的主机指纹。' : '连接会立即断开。再次连接需要重新配对。'));
-    const b = button(ios ? '删除设备' : '移除设备', async () => {
-      if (selected === d.id) await switchTo('');
-      await rpc('device/remove', { device: d.id });
-      saved.delete(d.id);
-      localStorage.removeItem('recent-dirs/' + d.id);
-      if (ios) {
-        const order = JSON.parse(localStorage.getItem('device-order') || '[]');
-        localStorage.setItem('device-order', JSON.stringify(order.filter((id) => id !== d.id)));
-      }
+    const box = sheet('移除 ' + d.name + '？');
+    box.append(node('p', d.ssh ? '移除登录信息和已保存的主机指纹。' : '连接会立即断开。再次连接需要重新配对。'));
+    const b = button('移除设备', async () => {
+      await forget(d.id);
       menuFor(null, true);
     });
     b.className = 'device-remove';
-    if (ios) b.prepend(icon('trash'));
     box.append(
       b,
       button('取消', () => menuFor(null, true)),
