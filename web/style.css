@@ -181,10 +181,12 @@ button {
   border-radius: 7px;
   white-space: nowrap;
 }
-button:not(:disabled):hover,
-summary:hover {
-  background: var(--divider);
-  color: var(--ink);
+@media (hover: hover) {
+  button:not(:disabled):hover,
+  summary:hover {
+    background: var(--divider);
+    color: var(--ink);
+  }
 }
 button:disabled {
   cursor: default;
@@ -899,6 +901,14 @@ dialog {
   max-height: 80dvh;
   padding: 20px;
   overflow-wrap: anywhere;
+}
+/* Sheets and popovers animate themselves. Don't transform fixed controls or the camera. */
+dialog[open]:not(.menu, .sheet-modal, .devices),
+#panel.devices:not(.menu, .sheet-modal) .device-content {
+  transition: opacity 150ms ease-out;
+  @starting-style {
+    opacity: 0;
+  }
 }
 dialog::backdrop {
   background: #0002;
@@ -1851,30 +1861,14 @@ main header:has(#host:not([hidden])) {
   border-top: 1px solid var(--divider);
   margin: 5px auto;
 }
-.device-content .row {
-  justify-content: space-evenly;
-  gap: 2px;
-}
-.device-content .row button {
-  gap: 5px;
-  padding: 6px;
-}
-.pair-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  margin: 4px 0 10px;
-}
-.devices .pair-actions .device-link {
-  justify-content: center;
-  padding-inline: 4px;
-  background: var(--chip);
-}
 .devices .device-code {
   display: grid;
   justify-items: center;
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
+}
+.devices .device-code:empty {
+  height: 225px;
 }
 .device-code small {
   max-width: 100%;
@@ -2086,10 +2080,22 @@ dialog.popover {
 #panel.sheet-modal {
   display: block;
   --f7-sheet-height: auto;
+  --f7-page-transition-duration: var(--f7-sheet-transition-duration);
   position: fixed;
   inset: auto 0 0;
   background: var(--f7-sheet-bg-color);
   overflow: auto;
+}
+#panel.sheet-modal #details {
+  overflow: clip;
+}
+.device-back {
+  order: -1;
+}
+.device-back svg.right {
+  width: 20px;
+  height: 20px;
+  transform: rotate(180deg);
 }
 .mobile #panel.devices .heading {
   touch-action: none;
@@ -2432,11 +2438,16 @@ dialog.popover {
   }
   .mobile #panel.devices .heading button {
     position: absolute;
-    right: 0;
     border-radius: 50%;
     background: var(--chip);
     width: 36px;
     height: 36px;
+  }
+  .mobile #panel.devices .heading .device-back {
+    left: 0;
+  }
+  .mobile #panel.devices .heading button:not(.device-back) {
+    right: 0;
   }
   .mobile #panel.devices .device-row,
   .mobile #panel.devices .device-link {
@@ -2449,12 +2460,6 @@ dialog.popover {
   .mobile #panel.devices .device-link svg {
     width: 20px;
     height: 20px;
-  }
-  .mobile #panel.devices .pair-actions .device-link {
-    border-radius: 25px;
-    color: var(--accent);
-    font-size: 16px;
-    gap: 6px;
   }
   .mobile #panel.devices .device-row small {
     font-size: 14px;
@@ -2474,9 +2479,6 @@ dialog.popover {
   }
   .mobile #panel.devices .device-content p {
     font-size: 14px;
-  }
-  .mobile .device-content .row .device-link {
-    font-size: 15px;
   }
   .mobile #panel.menu {
     border-radius: 22px;

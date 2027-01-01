@@ -143,27 +143,56 @@ const devices = (() => {
     }
   }
 
-  function sheet(label, anchor) {
+  function sheet(label, { anchor, back, full } = {}) {
+    const reuse = mobile && !full && p.open && p.f7Modal?.type === 'sheet';
+    const reverse = !back || (back === drawer && p.querySelector('.device-back'));
+    const height = reuse && $('details').offsetHeight;
     reset();
-    const replacing = p.open && p.classList.contains('sheet-modal');
-    const box = panel(label, anchor);
+    const box = reuse ? $('details') : panel(label, anchor);
+    if (reuse) {
+      p.setAttribute('aria-label', label);
+      p.querySelector('h2').textContent = label;
+      p.focus({ preventScroll: true });
+    }
     p.classList.add('devices');
-    box.append(node('div', null, 'device-content'));
-    const content = box.firstChild;
-    // Wait for the caller to populate the sheet and pick a full-screen scanner if needed.
-    if (mobile && !anchor) queueMicrotask(() => {
-      if (!content.isConnected || !p.open || p.matches('.scanner, .pin-page')) return;
+    const content = node('div', null, 'device-content');
+    box.replaceChildren(content);
+    if (!mobile) return content;
+    if (full) {
+      p.classList.add(full);
+      return content;
+    }
+    if (back) {
+      const b = iconButton('right', back === drawer ? '返回设备列表' : '返回添加设备', back);
+      b.classList.add('device-back');
+      p.querySelector('.heading').append(b);
+    }
+    if (reuse) {
+      box.classList.add(reverse ? 'router-transition-backward' : 'router-transition-forward');
+      content.classList.add(reverse ? 'page-previous' : 'page-next');
+      // Animate the sheet's change in height along with the incoming page.
+      queueMicrotask(() => {
+        if (!content.isConnected || motion.matches) return;
+        const next = content.offsetHeight;
+        if (next === height) return;
+        const timing = content.getAnimations()[0]?.effect.getTiming();
+        if (timing) box.animate({ height: [height + 'px', next + 'px'] }, {
+          duration: timing.duration, easing: timing.easing,
+        });
+      });
+    } else {
       p.classList.add('sheet-modal');
       const sheet = ui.sheet.create({
         el: p, backdrop: false, swipeToClose: true, swipeHandler: '.heading',
         animate: !motion.matches,
         on: { closed() { if (p.f7Modal === this) p.close(); } },
       });
-      sheet.open(!replacing && !motion.matches);
-    });
+      sheet.open();
+    }
     return content;
   }
   function dismiss() {
+    if (mobile && p.matches('.scanner, .pin-page')) return addDevice();
     const sheet = p.f7Modal;
     if (sheet?.type !== 'sheet') return p.close();
     return new Promise(resolve => {
@@ -174,6 +203,8 @@ const devices = (() => {
   }
   function reset() {
     cleanup?.();
+    p.querySelector('.device-back')?.remove();
+    $('details').classList.remove('router-transition-forward', 'router-transition-backward');
     cleanup = chooser = invite = pairing = null;
   }
   function link(text, name, fn) {
@@ -186,7 +217,7 @@ const devices = (() => {
     if (mobile) return drawer();
     const popup = !compact.matches && !manage;
     const label = manage ? '管理设备' : '切换设备';
-    const box = sheet(label, popup && anchor);
+    const box = sheet(label, { anchor: popup && anchor });
     chooser = () => {
       box.replaceChildren();
       if (popup) box.append(node('small', label, 'caption'));
@@ -211,11 +242,16 @@ const devices = (() => {
       box.append(link(popup ? '添加设备…' : '添加设备', 'plus', pair));
       if (!manage)
         box.append(link(popup ? '管理设备…' : '管理设备', 'settings', () => menuFor(null, true)));
-      if (!manage && document.body.classList.contains('mac'))
-        box.append(link('共享配置', 'cloud', shared));
       if (popup) placeMenu(anchor);
     };
     chooser();
+  }
+
+  function addDevice() {
+    sheet('添加设备', { back: drawer }).append(
+      link('配对', 'scan', scan),
+      link('显示本机配对码', 'keypad', pair),
+    );
   }
 
   function drawer() {
@@ -225,15 +261,7 @@ const devices = (() => {
     const list = node('ul');
     scroll.append(list);
     page.append(scroll);
-    const add = link('添加设备', 'plus', () => {
-      sheet('添加设备').append(
-        link('扫码配对', 'scan', scan),
-        link('输入配对码', 'keypad', enter),
-        link('显示本机配对码', 'scan', pair),
-        ...(ios ? [node('hr'), link('共享配置', 'cloud', shared)] : []),
-      );
-    });
-    box.append(page, add);
+    box.append(page, link('添加设备', 'plus', addDevice));
     const menu = $('device-menu');
     const saveOrder = () => {
       const order = Array.from(list.children, row => row.dataset.id);
@@ -312,68 +340,6 @@ const devices = (() => {
     };
     chooser();
   }
-  function shared() {
-    const box = sheet('共享配置');
-    const local = (!selected && current) || initialized.get('').defaults;
-    const settings = {
-      model: local.model,
-      reasoning_effort: local.thinking || 'none',
-      follow_up: local.follow_up || 'steer',
-    };
-    const describe = (value) =>
-      value.model +
-      ' · ' +
-      effortLabel(value.reasoning_effort) +
-      ' · ' +
-      (value.follow_up === 'steer' ? '引导' : '排队');
-    async function apply(action) {
-      const payload = { action, settings: action === 'save' ? settings : null };
-      box.inert = true;
-      try {
-        const data = await desktop.invoke('cloud', payload);
-        if (!box.isConnected || !p.open || data.cancelled) return;
-        if (action === 'save' && !data.error) return await apply('read');
-        box.replaceChildren(
-          node(
-            'p',
-            '两端选择 iCloud 云盘中的同一文件夹。启动时读取默认模型、思考强度和后续消息方式。密钥和服务地址保留在本机。',
-          ),
-        );
-        if (data.folder) {
-          box.append(
-            node(
-              'strong',
-              (data.container ? 'iCloud · Pie' : data.folder) + ' / pie-settings.toml',
-            ),
-          );
-          if (data.settings) box.append(node('p', describe(data.settings)));
-          if (!data.error) {
-            const form = node('form');
-            box.append(node('small', '本机 · ' + describe(settings)), form);
-            submitForm(form, data.settings ? '用本机设置覆盖共享配置' : '写入本机设置', () =>
-              apply('save'),
-            );
-          }
-        }
-        if (data.error) error(box, data.error);
-        if (data.native && !data.container)
-          box.append(link('使用 Pie 的 iCloud 容器', 'cloud', () => apply('container')));
-        box.append(
-          link(data.folder ? '更换文件夹' : '选择共享文件夹', 'folder', () => apply('folder')),
-        );
-        if (data.folder || data.error) {
-          box.append(link('停止共享，保留文件', 'close', () => apply('off')));
-          box.append(node('small', '重启 Pie 后生效。现有会话保持原设置。'));
-        }
-      } catch (e) {
-        error(box, e);
-      } finally {
-        box.inert = false;
-      }
-    }
-    return apply('read');
-  }
-
   async function forget(id) {
     if (selected === id) await switchTo('', 'remove');
     await rpc('device/remove', { device: id });
@@ -454,15 +420,11 @@ const devices = (() => {
     );
   }
   async function pair() {
-    const box = mobile ? sheet('本机配对码') : tabs(false);
+    const box = mobile ? sheet('本机配对码', { back: addDevice }) : tabs(false);
     const area = node('div', null, 'device-code');
     const note = node('p', '配对后双方可操作会话和执行工具。');
     box.append(area, note);
-    if (!mobile) {
-      const row = node('div', null, 'row');
-      row.append(link('扫码配对', 'scan', scan), link('输入配对码', 'keypad', enter));
-      box.append(row);
-    }
+    if (!mobile) box.append(link('配对', 'scan', scan));
     try {
       const { code, width, cells, relay } = await rpc('device/code');
       const expire = () => rpc('device/expire', { code }).catch(() => {});
@@ -493,6 +455,7 @@ const devices = (() => {
         expire();
       };
     } catch (e) {
+      if (!area.hasChildNodes()) area.remove();
       error(box, e);
     }
   }
@@ -534,10 +497,7 @@ const devices = (() => {
       if (box.isConnected && p.open) success(find(device));
     } catch (e) {
       if (!box.isConnected || !p.open) return;
-      box.replaceChildren(
-        link('重新扫码', 'scan', scan),
-        link('输入配对码', 'keypad', () => enter()),
-      );
+      box.replaceChildren(link('重新配对', 'retry', scan));
       error(box, e);
     }
   }
@@ -552,21 +512,19 @@ const devices = (() => {
       throw Error('无效的设备地址');
     return { address: addresses[0], fallback: addresses[1], code: match[2], key: match[3] };
   }
-  async function nativePair(camera) {
+  async function nativePair() {
     const box = p.querySelector('.device-content');
     try {
-      const value = await desktop.invoke('pair_input', { camera });
+      const value = await desktop.invoke('pair_input');
       if (!value || !box.isConnected || !p.open) return;
       const params = /^\d{6}$/.test(value) ? { code: value } : invitation(value);
-      return join(sheet('连接设备'), params);
+      return join(sheet('连接设备', { back: addDevice }), params);
     } catch (e) {
       if (box.isConnected && p.open) error(box, e);
     }
   }
   function enter() {
-    if (ios && desktop) return nativePair(false);
-    const box = sheet('输入配对码');
-    if (mobile) p.classList.add('pin-page');
+    const box = sheet('输入配对码', { full: 'pin-page' });
     box.append(node('p', '连接同一 Wi-Fi，输入另一台设备二维码下方的 6 位数字。'));
     const form = node('form');
     box.append(form);
@@ -582,7 +540,9 @@ const devices = (() => {
     for (const slot of slots) slot.setAttribute('aria-hidden', 'true');
     pin.append(digits, ...slots);
     form.append(pin);
-    const submit = submitForm(form, '配对', () => join(box, { code: digits.value }));
+    const submit = submitForm(form, '配对', () =>
+      join(sheet('连接设备', { back: addDevice }), { code: digits.value }));
+    box.append(link('扫码配对', 'scan', scan));
     submit.disabled = true;
     digits.oninput = () => {
       const value = digits.value.replace(/\D/g, '').slice(0, 6);
@@ -605,9 +565,8 @@ const devices = (() => {
     digits.focus({ preventScroll: true });
   }
   async function scan() {
-    if (ios && desktop) return nativePair(true);
-    const box = sheet('扫码配对');
-    if (mobile) p.classList.add('scanner');
+    if (ios && desktop) return nativePair();
+    const box = sheet('扫码配对', { full: 'scanner' });
     const video = node('video');
     video.muted = video.playsInline = true;
     box.append(video, link('输入配对码', 'keypad', enter));
@@ -633,14 +592,13 @@ const devices = (() => {
         for (let i = 0; i < rgb.length; i += 4) pixels += String.fromCharCode(rgb[i + 1]);
         const url = await rpc('device/scan', { pixels: btoa(pixels) });
         if (url?.startsWith('pie://pair/') && box.isConnected && p.open)
-          return join(sheet('扫码配对'), invitation(url));
+          return join(sheet('连接设备', { back: addDevice }), invitation(url));
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     } catch (e) {
       if (!box.isConnected || !p.open) return;
-      const fallback = sheet('扫码配对');
-      error(fallback, '无法扫码，请检查相机权限或输入配对码。');
-      fallback.append(link('输入配对码', 'keypad', enter));
+      enter();
+      error(p.querySelector('.device-content'), '无法扫码，请检查相机权限或输入配对码。');
     }
   }
 
@@ -728,7 +686,6 @@ const devices = (() => {
   async function setup() {
     Object.assign(paths, {
       grip: 'M4 7H20M4 12H20M4 17H20',
-      cloud: 'M7 18H18A4 4 0 0 0 18 10A6 6 0 0 0 6 10A4 4 0 0 0 7 18Z',
       laptop: 'M5 5H19V16H5ZM2 19H22',
       phone: 'M7 2H17Q19 2 19 4V20Q19 22 17 22H7Q5 22 5 20V4Q5 2 7 2ZM11 19H13',
       both: 'M7 9L12 4L17 9M7 15L12 20L17 15',
@@ -740,11 +697,20 @@ const devices = (() => {
     });
     $('tasks').hidden = true;
     $('host').onclick = $('device').onclick = (e) => menuFor(e.currentTarget);
-    p.addEventListener('cancel', (e) => {
-      if (p.f7Modal?.type === 'sheet') {
+    // Repeated Escape can produce a non-cancelable dialog close. Navigate at
+    // keydown, and retain cancel for system back gestures without a keyboard.
+    function goBack(e) {
+      if (!e.cancelable) return;
+      if (p.f7Modal?.type === 'sheet' || p.matches('.scanner, .pin-page')) {
         e.preventDefault();
-        dismiss();
+        const back = p.querySelector('.device-back');
+        if (back) back.click();
+        else dismiss();
       }
+    }
+    p.addEventListener('cancel', goBack);
+    p.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !e.isComposing) goBack(e);
     });
     p.addEventListener('close', () => {
       if (!p.open) {

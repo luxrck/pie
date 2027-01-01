@@ -174,6 +174,15 @@ typedef void (^PiePairResult)(const char *);
 }
 
 - (void)toggle {
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView transitionWithView:self.view duration:0.2 options:UIViewAnimationOptionTransitionCrossDissolve
+                        animations:^{ [self switchMode]; } completion:nil];
+    } else {
+        [self switchMode];
+    }
+}
+
+- (void)switchMode {
     [self stopCamera];
     [self.view endEditing:YES];
     self.pin = nil;
@@ -289,12 +298,12 @@ typedef void (^PiePairResult)(const char *);
 }
 @end
 
-void pie_pair_input(UIView *view, bool camera, PiePairResult done) {
+void pie_pair_input(UIView *view, PiePairResult done) {
     UIViewController *root = view.window.rootViewController;
     if (!root || root.presentedViewController) return;
     PiePairing *page = [PiePairing new];
     page.done = done;
-    page.camera = camera;
+    page.camera = YES;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
     [root presentViewController:nav animated:YES completion:nil];

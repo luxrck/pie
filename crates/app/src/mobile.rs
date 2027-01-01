@@ -21,11 +21,7 @@ async fn connect(
     #[cfg(target_os = "android")]
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
-    #[cfg(target_os = "ios")]
-    let settings = crate::cloud::load().await;
-    #[cfg(not(target_os = "ios"))]
-    let settings = None;
-    let (tx, mut rx) = pie_server::mobile(root, workspace, settings)?;
+    let (tx, mut rx) = pie_server::mobile(root, workspace)?;
     server.0.lock().unwrap().replace(tx);
     tauri::async_runtime::spawn(async move {
         while let Some(line) = rx.recv().await {
@@ -54,11 +50,11 @@ fn send(server: State<'_, Server>, message: Value) -> Result<(), String> {
 // invitation or six typed digits cross the boundary to the local device UI.
 #[cfg(target_os = "ios")]
 #[tauri::command]
-async fn pair_input(webview: tauri::Webview, camera: bool) -> Result<Option<String>, String> {
+async fn pair_input(webview: tauri::Webview) -> Result<Option<String>, String> {
     use block2::RcBlock;
     use std::ffi::{CStr, c_char, c_void};
     unsafe extern "C" {
-        fn pie_pair_input(view: *mut c_void, camera: bool, done: *mut c_void);
+        fn pie_pair_input(view: *mut c_void, done: *mut c_void);
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     webview
@@ -76,13 +72,7 @@ async fn pair_input(webview: tauri::Webview, camera: bool) -> Result<Option<Stri
                 }
             });
             // SAFETY: the view is borrowed for this call and the controller copies the block.
-            unsafe {
-                pie_pair_input(
-                    platform.inner().cast(),
-                    camera,
-                    RcBlock::as_ptr(&done).cast(),
-                )
-            }
+            unsafe { pie_pair_input(platform.inner().cast(), RcBlock::as_ptr(&done).cast()) }
         })
         .map_err(|e| e.to_string())?;
     rx.await.map_err(|_| "无法打开配对页面".to_owned())
@@ -95,12 +85,7 @@ pub fn run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let builder = tauri::Builder::default().manage(Server::default());
     #[cfg(target_os = "ios")]
-    let builder = builder.invoke_handler(tauri::generate_handler![
-        connect,
-        send,
-        pair_input,
-        crate::cloud::cloud
-    ]);
+    let builder = builder.invoke_handler(tauri::generate_handler![connect, send, pair_input]);
     #[cfg(not(target_os = "ios"))]
     let builder = builder.invoke_handler(tauri::generate_handler![connect, send]);
     builder.run(tauri::generate_context!()).expect("启动 Pie");

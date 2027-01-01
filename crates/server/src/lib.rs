@@ -95,22 +95,6 @@ fn connection(options: Arc<Options>) -> (dispatch::Connection, mpsc::Receiver<St
     )
 }
 
-// Only trusted App hosts supply these defaults, before any RPC connections exist.
-fn app_settings(mut config: Config, settings: Option<Value>) -> Config {
-    if let Some(data) = settings
-        && let (Some(model), Some(effort), Ok(mode)) = (
-            data["model"].as_str(),
-            data["reasoning_effort"].as_str(),
-            serde_json::from_value(data["follow_up"].clone()),
-        )
-    {
-        config.model = model.into();
-        config.reasoning_effort = effort.into();
-        config.follow_up = mode;
-    }
-    config
-}
-
 pub async fn run(
     config: Config,
     storage: pie_core::Storage,
@@ -120,16 +104,6 @@ pub async fn run(
     listen: Option<SocketAddr>,
     app: bool,
 ) -> Result<(), String> {
-    let config = if app {
-        app_settings(
-            config,
-            std::env::var("PIE_APP_SETTINGS")
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok()),
-        )
-    } else {
-        config
-    };
     registry.configure(&config)?;
     let options = Arc::new(Options {
         sessions: Default::default(),
@@ -176,18 +150,11 @@ pub async fn run(
 type Channel = (mpsc::Sender<String>, mpsc::Receiver<String>);
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-pub fn mobile(
-    root: std::path::PathBuf,
-    workspace: std::path::PathBuf,
-    settings: Option<Value>,
-) -> Result<Channel, String> {
+pub fn mobile(root: std::path::PathBuf, workspace: std::path::PathBuf) -> Result<Channel, String> {
     // Keep device credentials and session logs outside the user-visible workspace.
     let storage = pie_core::Storage::at(root.clone());
     let layers = pie_core::Storage::at_split(&workspace, root);
-    let mut config = app_settings(
-        Config::load_in(&layers).map_err(|e| e.to_string())?,
-        settings,
-    );
+    let mut config = Config::load_in(&layers).map_err(|e| e.to_string())?;
     config.cwd = Some(workspace);
     let mut registry = Registry::empty(config.tool_defaults());
     registry.configure(&config)?;
@@ -332,27 +299,5 @@ impl Options {
                 eprintln!("{e}")
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod settings_tests {
-    use super::*;
-    #[test]
-    fn app_preferences_do_not_redirect_requests_or_replace_local_credentials() {
-        let original = Config::default();
-        let config = app_settings(
-            original.clone(),
-            Some(json!({
-                "model":"custom","reasoning_effort":"low","follow_up":"queue",
-                "api_key":"other","base_url":"http://127.0.0.1:1","cwd":"/tmp"
-            })),
-        );
-        assert_eq!(config.model, "custom");
-        assert_eq!(config.reasoning_effort, "low");
-        assert_eq!(config.follow_up, pie_core::config::FollowUpMode::Queue);
-        assert_eq!(config.base_url, original.base_url);
-        assert_eq!(config.api_key, original.api_key);
-        assert_eq!(config.cwd, original.cwd);
     }
 }

@@ -14,15 +14,12 @@ tauri = { version = "2", features = ["macos-private-api"] }
 serde_json.workspace = true
 tauri-plugin-dialog = "2"
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-serde.workspace = true
-toml.workspace = true
-
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = "0.6"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 

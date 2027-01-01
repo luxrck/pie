@@ -30,12 +30,16 @@ await build({
   outfile: output + 'js',
 });
 
-// Only take the library's glass tokens from its global stylesheet.
-const glass = read('framework7/framework7.css').match(/--f7-glass-[a-z-]*:[^;]+;/g);
+// Reuse the theme's page entry transitions without a second navigation stack.
+const base = read('framework7/framework7.css');
+const transitions = base.match(/^\.(ios|md) \.router-transition-(forward \.page-next|backward \.page-previous) \{[^}]+\}|^@keyframes (ios|md)-page-(next|previous)-to-current \{[\s\S]*?^\}/gm);
+if (transitions.length !== 8) throw Error('Check the Framework7 page transitions');
+const glass = base.match(/--f7-glass-[a-z-]*:[^;]+;/g);
 const colors = glass.filter(s => !s.includes('-thumb:'));
 if (colors.length !== 4) throw Error('Check the Framework7 glass palette');
 const css = [
   `.ios{${colors.slice(0, 2).join('')}} .ios.dark{${colors.slice(2).join('')}}`,
+  ...transitions,
   ...components.map(name => read('framework7/components/' + name + '/' + name + '.css')),
 ].join('\n');
 writeFileSync(output + 'css', header + '\n' + (await transform(css, { loader: 'css', minify: true })).code);
