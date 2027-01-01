@@ -134,7 +134,7 @@ test('streaming and sidebar refresh keep visible content in place', async (t) =>
   assert.equal(await page.locator('aside').evaluate((el) => el.getAnimations().length), 0);
 });
 
-test('Framework7 keeps the mobile toolbar fixed while the keyboard and push panel move', async (t) => {
+test('Framework7 moves the mobile toolbar with the conversation but not the keyboard', async (t) => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage({
@@ -215,9 +215,15 @@ test('Framework7 keeps the mobile toolbar fixed while the keyboard and push pane
     return drawer.width > 0 && Math.abs(drawer.x) < 1 && Math.abs(drawer.right - main.x) < 1 && Math.abs(main.width - innerWidth) < 0.01;
   });
   assert.ok((await page.locator('#composer').boundingBox()).x > 300);
+  await page.waitForFunction(() => ui.panel.allowOpen && sidebarPanel.opened);
+  const drawer = await page.locator('#history').boundingBox();
+  assert.ok((await toolbar()).x > drawer.width);
+  assert.ok((await page.locator('#new').boundingBox()).x >= 390);
+  assert.ok((await page.locator('#history-filter').boundingBox()).y < 20);
+  assert.equal(await page.evaluate(() => getComputedStyle($('history')).transitionDuration), '0.19s');
   await page.mouse.click(365, 420);
-  assert.deepEqual(await toolbar(), initial);
   await page.waitForFunction(() => document.querySelector('main').getBoundingClientRect().left === 0);
+  assert.deepEqual(await toolbar(), initial);
   await page.evaluate(() => panel('测试'));
   assert.ok(await page.isVisible('#sidebar'));
   await page.keyboard.press('Escape');
@@ -1176,8 +1182,11 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   }
   await phone.waitForSelector('body.fold');
   await phone.tap('#sidebar');
-  await phone.locator('#toolbar #theme').waitFor();
-  assert.equal(await phone.locator('footer button:visible').count(), 1);
+  await phone.locator('footer #theme').waitFor();
+  assert.equal(await phone.locator('footer button:visible').count(), 2);
+  assert.ok((await phone.locator('#theme').boundingBox()).x > (await phone.locator('#device').boundingBox()).x);
+  await phone.tap('#theme');
+  assert.equal(await phone.evaluate(() => document.documentElement.classList.contains('dark')), true);
   assert.ok(await phone.locator('#search').isHidden());
   await phone.fill('#filter', 'no match here');
   await phone.getByText('没有匹配的会话').waitFor();
@@ -1212,6 +1221,13 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.locator('.session button').first().click();
   await phone.waitForFunction(() => current && document.body.classList.contains('fold'));
   assert.equal(await phone.inputValue('#input'), '');
+  await phone.tap('#sidebar');
+  await phone.waitForFunction(() => ui.panel.allowOpen && sidebarPanel.opened);
+  await phone.tap('.session.selected .session-more');
+  await phone.waitForSelector('#panel.session-menu.selected[open]');
+  await phone.keyboard.press('Escape');
+  await phone.tap('#sidebar');
+  await phone.waitForFunction(() => ui.panel.allowOpen && !sidebarPanel.opened);
   await phone.fill('#input', 'remote draft');
   await phone.evaluate(() => change(current, 'session/rename', { title: '共享对话' }));
   await mac.waitForFunction(() => document.getElementById('title').textContent === '共享对话');

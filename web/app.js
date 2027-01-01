@@ -131,7 +131,12 @@ if (devices.mobile) {
     const { clientX, clientY } = e.changedTouches[0];
     if (ring.contains(document.elementFromPoint(clientX, clientY))) ring.click();
   };
-  $('new').before($('theme'));
+  // Move the toolbar with the conversation, including during interactive swipes.
+  const main = document.querySelector('main');
+  const conversation = node('div');
+  conversation.id = 'conversation';
+  main.before(conversation);
+  conversation.append($('toolbar'), main);
   $('search').hidden = true;
   $('history-filter').hidden = false;
   const title = node('span', $('title').textContent);
@@ -142,7 +147,7 @@ if (devices.mobile) {
   $('composer').addEventListener('click', (e) => {
     if (!e.target.closest('button, input, textarea, a, #files')) $('input').focus({ preventScroll: true });
   });
-  paths.sidebarClosed = 'M3 7H21M3 15H15';
+  paths.sidebar = paths.sidebarClosed = 'M3 7H21M3 15H15';
   const viewport = window.visualViewport;
   const scroll = $('scroll');
   // Keep the conversation pinned through every frame of a keyboard resize.
@@ -710,11 +715,20 @@ function sidebar(animate = false) {
       b.removeAttribute('title');
       b.ondblclick = null;
       b.setAttribute('aria-haspopup', 'menu');
-      b.oncontextmenu = (e) => {
-        e.preventDefault();
+      const show = () => {
         if (p.open || !b.isConnected || nav.closest('[inert]')) return;
         sessionMenu(row, title, actions);
       };
+      b.oncontextmenu = (e) => {
+        e.preventDefault();
+        show();
+      };
+      if (row.classList.contains('selected')) {
+        const more = iconButton('dots', '会话操作', show);
+        more.className = 'session-more';
+        more.setAttribute('aria-haspopup', 'menu');
+        row.append(more);
+      }
     } else row.append(...actions);
     content.append(row);
   }
@@ -736,6 +750,7 @@ function sessionMenu(row, title, actions) {
   const rect = row.getBoundingClientRect();
   const box = panel(title, row);
   p.classList.add('session-menu');
+  p.classList.toggle('selected', row.classList.contains('selected'));
   for (const item of actions) {
     const option = button(item.title, () => {
       p.close();
@@ -2476,14 +2491,16 @@ function reflectFold(hidden) {
   toggle.setAttribute('aria-expanded', String(!hidden));
   toggle.replaceChildren(icon(hidden ? 'sidebarClosed' : 'sidebar'));
   document.querySelector('main').inert = compact.matches && !hidden;
+  if (devices.mobile) $('new').inert = compact.matches && !hidden;
   devices.header();
 }
 function layoutSidebar() {
   const history = $('history');
+  const view = $('conversation') || document.querySelector('main');
   if (compact.matches) {
     history.classList.add('panel', 'panel-left', 'panel-push');
     $('shade').classList.add('panel-backdrop');
-    document.querySelector('main').classList.add('view');
+    view.classList.add('view');
     sidebarPanel = ui.panel.create({
       el: history, backdropEl: $('shade'), swipe: true, swipeActiveArea: 32,
       on: { open: () => reflectFold(false), close: () => reflectFold(true) },
@@ -2497,7 +2514,7 @@ function layoutSidebar() {
     sidebarPanel = null;
     history.className = '';
     $('shade').className = '';
-    document.querySelector('main').classList.remove('view');
+    view.classList.remove('view');
   }
   reflectFold(compact.matches);
 }

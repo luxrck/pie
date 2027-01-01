@@ -86,14 +86,33 @@
 .mobile #title {
   white-space: nowrap;
 }
-.mobile #toolbar #theme {
+.mobile #conversation:not(.view) {
+  display: contents;
+}
+.mobile #toolbar #new {
   margin-left: auto;
 }
-.mobile.fold #toolbar #theme {
+.mobile {
+  --session-highlight: light-dark(#e6e7eb, #3a3a3a);
+  --session-blue: light-dark(#1463cf, #70a5ff);
+}
+.mobile .session.selected,
+.mobile #panel.session-menu.selected::before {
+  background: var(--session-highlight);
+  color: var(--session-blue);
+}
+.mobile .session-more {
+  width: 44px;
+  height: 100%;
+  flex: none;
+  color: var(--weak);
+}
+.mobile .session-more svg {
+  width: 21px;
+  height: 21px;
+}
+.mobile .session:has(#rename) .session-more {
   display: none;
-}
-.mobile.fold #toolbar #new {
-  margin-left: auto;
 }
 .mobile :is(#sessions, #panel.session-menu),
 .mobile :is(#sessions, #panel.session-menu) :not(input) {
@@ -2284,13 +2303,16 @@ dialog.popover {
 /* Mobile. Only the controls float over the conversation. Text stays on the page. */
 @media (max-width: 740px) {
   body.mobile {
-    --drawer-width: min(82.5vw, 348px);
+    --drawer-width: min(82.5vw, 348px, 100vw - 64px);
+    --f7-panel-transition-duration: 190ms;
+    --f7-panel-transition-timing-function: cubic-bezier(.18, .75, .25, 1);
     --titlebar-height: calc(62px + env(safe-area-inset-top));
     --safe-bottom: max(12px, env(safe-area-inset-bottom));
     --overlap: calc(var(--dock-height, 110px) + var(--safe-bottom));
     --ink: light-dark(#171719, #f8f8fa);
     --accent: light-dark(#007aff, #3395ff);
-    --canvas: light-dark(#fff, #101012);
+    --canvas: light-dark(#fff, #212121);
+    --side: light-dark(#f5f5f7, #0d0d0d);
     --chip: light-dark(#79798912, #eeeeff14);
     height: var(--viewport-height, 100dvh);
     position: fixed;
@@ -2300,6 +2322,22 @@ dialog.popover {
     -webkit-tap-highlight-color: transparent;
     font-family: -apple-system, system-ui, sans-serif;
     font-size: 16px;
+    background: var(--side);
+  }
+  .mobile #conversation.view {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    position: relative;
+    pointer-events: none;
+  }
+  .mobile main:not([inert]) {
+    pointer-events: auto;
+  }
+  .mobile:has(#history:is(.panel-in, .panel-out, .panel-in-swipe)) main {
+    border-radius: 32px 0 0 32px;
+    overflow: clip;
+    box-shadow: 0 0 18px #0002;
   }
   .mobile.keyboard {
     --safe-bottom: 8px;
@@ -2364,7 +2402,7 @@ dialog.popover {
     height: 22px;
     stroke-width: 1.9;
   }
-  .mobile.fold #toolbar .icon,
+  .mobile #toolbar .icon,
   .mobile #composer,
   .mobile #completions,
   .mobile #panel.menu,
@@ -2483,19 +2521,51 @@ dialog.popover {
   .mobile #history {
     height: var(--viewport-height, 100dvh);
     border: 0;
-    border-radius: 0 28px 28px 0;
-    background: var(--f7-panel-bg-color);
-    padding-bottom: var(--safe-bottom);
+    background: var(--side);
+    color: var(--ink);
+    padding: calc(env(safe-area-inset-top) + 8px) 12px var(--safe-bottom);
+    backdrop-filter: none;
   }
   .mobile #shade {
-    background: #0003;
+    z-index: 0;
+    background: transparent;
+  }
+  .mobile #history-filter {
+    flex: none;
+    margin: 0 14px 8px 4px;
+    border-radius: 24px;
+    background: light-dark(#e7e7eb, #2b2b2b);
+    box-shadow: inset 0 0 0 1px var(--divider), inset 0 1px 4px #ffffff12;
+  }
+  .mobile #filter {
+    height: 48px;
+  }
+  .mobile #sessions {
+    mask-image: linear-gradient(transparent, black 8px, black calc(100% - 14px), transparent);
+    padding-bottom: 14px;
+  }
+  .mobile .group {
+    margin: 10px 13px 3px;
+    font-weight: 500;
+  }
+  .mobile .session[data-pinned] + .group {
+    margin-top: 18px;
+    border-top: 1px solid var(--divider);
+    height: auto;
+    padding-top: 18px;
   }
   .mobile .session {
     height: 48px;
     border-radius: 16px;
   }
   .mobile .session button:first-child {
+    padding-inline: 13px;
     font-size: 16px;
+    font-weight: 400;
+  }
+  .mobile .session.selected button:first-child {
+    font-weight: 500;
+    padding-right: 0;
   }
   .mobile aside footer {
     border: 0;
@@ -2623,11 +2693,24 @@ dialog.popover {
   background: light-dark(#0004, #0007);
 }
 .mobile #panel.session-menu::before,
+.mobile #panel.session-menu.selected::after,
 .mobile #panel.session-menu #details {
   position: absolute;
   left: 16px;
   overflow: hidden;
   transition: transform 260ms cubic-bezier(.21, .88, .32, 1.09), opacity 140ms;
+}
+.mobile #panel.session-menu.selected::before {
+  padding-right: 44px;
+}
+.mobile #panel.session-menu.selected::after {
+  content: '•••';
+  top: var(--row-top);
+  left: var(--row-width);
+  transform: translateX(-100%);
+  line-height: var(--row-height);
+  color: var(--weak);
+  letter-spacing: 2px;
 }
 .mobile #panel.session-menu::before {
   content: attr(aria-label);
@@ -2693,6 +2776,9 @@ dialog.popover {
 }
 .mobile #panel.session-menu:not(.shown)::before {
   transform: translateX(-7px) scale(.96);
+  opacity: 0;
+}
+.mobile #panel.session-menu:not(.shown)::after {
   opacity: 0;
 }
 .mobile #panel.session-menu:not(.shown) #details {
