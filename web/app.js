@@ -710,7 +710,7 @@ function showConversation(data) {
     }
     crumbs.lastElementChild.setAttribute('aria-current', 'page');
   }
-  for (const id of ['add', 'cwd', 'context', 'model', 'activity']) $(id).hidden = !!path;
+  for (const id of ['add', 'context', 'model', 'activity']) $(id).hidden = !!path;
   $('input').placeholder = path ? '给 ' + path.split('/').pop() + ' 发消息' : '给 Pie 发消息';
   $('input').value = drafts.get(conversationKey()) || '';
   renderFiles();
@@ -1643,7 +1643,7 @@ function controls() {
   const folder = s?.cwd?.split(/[\\/]/).filter(Boolean).pop() || s?.cwd || '工作目录';
   $('cwd').querySelector('span').textContent = folder;
   $('cwd').title = s?.cwd || '工作目录';
-  $('cwd').hidden = !!desktop && devices.mobile && !devices.selected;
+  $('cwd').hidden = !!path || (!!desktop && devices.mobile && !devices.selected);
   const follow = busy && !commands.isCommand() && !path;
   const running = follow && !staged().length && !$('input').value.trim();
   const steer = followMode(s) === 'steer';
